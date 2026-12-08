@@ -1,0 +1,32 @@
+{
+  "name": "smartapi",
+  "private": true,
+  "version": "0.4.2",
+  "type": "module",
+  "scripts": {
+    "dev": "vite --host 127.0.0.1",
+    "build": "vue-tsc --noEmit && vite build",
+    "test": "vitest run",
+    "fixture": "node scripts/fixture-server.mjs",
+    "tauri": "tauri",
+    "mac:build": "tauri build --bundles app,dmg"
+  },
+  "dependencies": {
+    "@tauri-apps/api": "^2.9.1",
+    "@tauri-apps/plugin-dialog": "^2.4.2",
+    "lucide-vue-next": "^0.468.0",
+    "naive-ui": "^2.45.3",
+    "prettier": "^3.10.2",
+    "vue": "^3.5.24",
+    "yaml": "^2.8.1"
+  },
+  "devDependencies": {
+    "@tauri-apps/cli": "^2.9.4",
+    "@types/node": "^22.20.7",
+    "@vitejs/plugin-vue": "^6.0.2",
+    "typescript": "~5.9.3",
+    "vite": "^7.2.2",
+    "vitest": "^3.2.4",
+    "vue-tsc": "^3.1.4"
+  }
+}
