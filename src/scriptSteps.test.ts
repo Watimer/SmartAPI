@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { formatScript, scriptSteps, setScriptSteps } from './scriptSteps'
+import { appendScript, formatScript, scriptSteps, setScriptSteps, validateScriptLibrary } from './scriptSteps'
 import { emptyWorkspace, newRequest } from './types'
 import { parseBackup } from './importers'
 
@@ -24,6 +24,48 @@ describe('script lists', () => {
     expect(restored.requests[0]?.preScripts).toEqual(request.preScripts)
     expect(restored.requests[0]?.scriptsEnabled).toBe(false)
     expect(() => parseBackup(JSON.stringify({ ...workspace, requests: [{ ...request, preScripts: [{}] }] }))).toThrow('脚本列表')
+  })
+})
+
+describe('project script library', () => {
+  const entry = { id: 'template', name: '记录时间', source: 'console.log(Date.now())' }
+
+  it('appends independent copies to either phase without changing the execution switch', () => {
+    const request = newRequest()
+    request.preScript = 'console.log(1)'
+    const pre = appendScript(request, 'preScripts', entry)
+    const post = appendScript(request, 'postScripts', entry)
+    expect(request.preScripts?.map(step => step.source)).toEqual(['console.log(1)', entry.source])
+    expect(request.postScripts).toEqual([{ ...entry, id: post.id, enabled: true, kind: 'javascript' }])
+    expect(new Set([entry.id, pre.id, post.id]).size).toBe(3)
+    pre.source = 'edited'
+    expect(post.source).toBe(entry.source)
+    expect(request.scriptsEnabled).toBe(false)
+  })
+
+  it('enforces the per-phase limit', () => {
+    const request = newRequest()
+    for (let index = 0; index < 20; index++) appendScript(request, 'preScripts', entry)
+    expect(() => appendScript(request, 'preScripts', entry)).toThrow('20')
+    expect(request.preScripts).toHaveLength(20)
+    expect(appendScript(request, 'postScripts', entry).name).toBe(entry.name)
+  })
+
+  it('preserves the library on restore and handles old backups', () => {
+    const workspace = emptyWorkspace()
+    expect(parseBackup(JSON.stringify({ ...workspace, scriptLibrary: undefined })).scriptLibrary).toEqual([])
+    const backup = JSON.stringify({ ...workspace, scriptLibrary: [entry] })
+    expect(parseBackup(backup).scriptLibrary).toEqual([entry])
+    for (const invalid of [null, {}, [null], [entry, entry], [{ ...entry, source: 1 }]]) {
+      expect(() => parseBackup(JSON.stringify({ ...workspace, scriptLibrary: invalid }))).toThrow('脚本库')
+    }
+  })
+
+  it('rejects blank, conflicting or oversized entries', () => {
+    for (const changes of [{ name: ' ' }, { name: 'a'.repeat(81) }, { source: ' ' }, { source: '字'.repeat(22000) }]) {
+      expect(() => validateScriptLibrary([{ ...entry, ...changes }])).toThrow()
+    }
+    expect(() => validateScriptLibrary([entry, { ...entry, id: 'another' }])).toThrow('同名')
   })
 })
 

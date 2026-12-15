@@ -1,23 +1,26 @@
 <script setup lang="ts">
-import { computed, onMounted, onUnmounted, ref, watch } from 'vue'
+import { computed, nextTick, onMounted, onUnmounted, ref, watch } from 'vue'
 import { NButton, NConfigProvider, NDropdown, NInput, NInputNumber, NModal, NRadioButton, NRadioGroup, NSelect, NSplit, NSwitch, zhCN, dateZhCN } from 'naive-ui'
 import { theme } from './theme'
+import appLogo from '../src-tauri/icons/128x128.png'
 import { invoke, isTauri } from '@tauri-apps/api/core'
 import { getCurrentWindow } from '@tauri-apps/api/window'
 import { open, save } from '@tauri-apps/plugin-dialog'
-import { ArrowDownToLine, ArrowUpFromLine, ArrowUpRight, Check, ChevronDown, ChevronRight, CircleHelp, Code2, Copy, FileJson, Folder, FolderPlus, Globe2, History, Layers, LoaderCircle, LockKeyhole, MoreHorizontal, Plus, Search, Send, Settings2, ShieldCheck, Square, Trash2, X } from 'lucide-vue-next'
+import { ArrowDownToLine, ArrowUpFromLine, ArrowUpRight, Check, ChevronDown, ChevronRight, CircleHelp, Code2, Copy, FileJson, Folder, FolderPlus, Globe2, History, Layers, Library, LoaderCircle, LockKeyhole, MoreHorizontal, Plus, Search, Send, Settings2, ShieldCheck, Square, Trash2, X } from 'lucide-vue-next'
 import PairEditor from './components/PairEditor.vue'
 import PayloadEditor from './components/PayloadEditor.vue'
 import PayloadViewer from './components/PayloadViewer.vue'
 import ResponseDetails from './components/ResponseDetails.vue'
 import ScriptEditor from './components/ScriptEditor.vue'
+import ScriptLibrary from './components/ScriptLibrary.vue'
+import type { ScriptPhase } from './scriptSteps'
 import SidebarResizer from './components/SidebarResizer.vue'
 import { caseLabel, requestGroups } from './requestTree'
-import { emptyWorkspace, newRequest, type ApiRequest, type HistoryEntry, type Project, type ResponseData, type Workspace } from './types'
+import { emptyWorkspace, newRequest, type ApiRequest, type HistoryEntry, type LibraryScript, type Project, type ResponseData, type Workspace } from './types'
 import { importCurl, importOpenApi, parseBackup, type ImportResult } from './importers'
 import { descendants, folderPath, folderRows, normalizeWorkspace } from './folders'
 import { executionSnapshot } from './executionSnapshot'
-import { rememberProject, startupProject } from './projectPreference'
+import { rememberProject, startupProject, rememberRequest, startupRequest } from './projectPreference'
 
 interface Tab { responseCollapsed?: boolean; request: ApiRequest; response?: ResponseData; running?: string; error?: string; executionEnvironment?: string }
 const desktop = isTauri()
@@ -27,12 +30,28 @@ const projectSessions = new Map<string, { workspace?: Workspace; tabs: Tab[]; ac
 const ready = ref(false), fatal = ref(''), saving = ref(false)
 const tabs = ref<Tab[]>([{ request: newRequest() }]), activeId = ref(tabs.value[0]!.request.id)
 const current = computed(() => tabs.value.find(tab => tab.request.id === activeId.value))
+const tabStrip = ref<HTMLElement>()
+watch(() => [ready.value, projectId.value, activeId.value, workspace.value.requests], () => {
+  if (desktop && ready.value && !switching.value) rememberRequest(projectId.value, workspace.value.requests.some(request => request.id === activeId.value) ? activeId.value : '')
+}, { flush: 'post' })
+watch(activeId, async () => {
+  await nextTick()
+  tabStrip.value?.querySelector('.request-tab.active')?.scrollIntoView({ block: 'nearest', inline: 'nearest' })
+})
+function scrollTabs(event: WheelEvent) {
+  const strip = tabStrip.value
+  if (!strip || strip.scrollWidth <= strip.clientWidth || Math.abs(event.deltaX) >= Math.abs(event.deltaY)) return
+  event.preventDefault()
+  strip.scrollLeft += event.deltaY * (event.deltaMode === 1 ? 16 : event.deltaMode === 2 ? strip.clientWidth : 1)
+}
 const responseCollapsed = computed(() => current.value?.responseCollapsed ?? !(current.value?.response || current.value?.running || current.value?.error))
 const section = ref('collection'), search = ref(''), collapsed = ref<string[]>([]), requestLimit = ref(100)
 const editorTab = ref('params'), responseTab = ref('body')
 const requestPaneSize = ref<number | string>(0.6)
 const historyEntries = ref<HistoryEntry[]>([]), historyOffset = ref(0), historyMore = ref(false)
 const modal = ref(''), envDraft = ref<Workspace>(emptyWorkspace()), envId = ref('')
+const scriptEditor = ref<InstanceType<typeof ScriptEditor>>()
+const libraryPhase = ref<ScriptPhase>(), libraryDraft = ref<LibraryScript>()
 const curlPreview = ref<{ source: string; request: ApiRequest; workspace: Workspace }>()
 const generatingCurl = ref(false)
 const envLayer = ref<'variables' | 'overrides'>('variables')
@@ -88,6 +107,21 @@ async function persist(next: Workspace) {
   try { if (desktop) await invoke('save_workspace', { projectId: projectId.value, workspace: clone(next) }); workspace.value = clone(next) }
   finally { saving.value = false }
 }
+function openLibrary(phase?: ScriptPhase, step?: LibraryScript) {
+  libraryPhase.value = phase
+  libraryDraft.value = step ? { id: '', name: step.name, source: step.source } : undefined
+  modal.value = 'library'
+}
+async function saveLibrary(entries: LibraryScript[]) {
+  await persist({ ...workspace.value, scriptLibrary: entries })
+  notify('脚本库已保存')
+}
+function chooseScript(entry: LibraryScript) {
+  if (!scriptEditor.value) return
+  scriptEditor.value.add(entry)
+  modal.value = ''
+  notify(current.value?.request.scriptsEnabled ? '已添加脚本副本，请保存接口' : '已添加脚本副本，如需运行请开启“发送时执行”并保存接口')
+}
 async function switchProject(id: string) {
   if (id === projectId.value || switching.value || saving.value) return
   if (tabs.value.some(tab => tab.running)) return notify('请等待或取消当前项目正在执行的请求')
@@ -99,7 +133,8 @@ async function switchProject(id: string) {
     const session = projectSessions.get(id)
     workspace.value = loaded ? normalizeWorkspace(loaded) : emptyWorkspace(); projectId.value = id
     if (desktop) rememberProject(id)
-    tabs.value = session?.tabs ?? []; activeId.value = session?.activeId ?? ''
+    const remembered = desktop ? startupRequest(id, workspace.value.requests) : undefined
+    tabs.value = session?.tabs ?? (remembered ? [{ request: clone(remembered) }] : []); activeId.value = session?.activeId ?? remembered?.id ?? ''
     projectSessions.delete(id)
     search.value = ''; collapsed.value = []; expandedRequests.value = []; requestLimit.value = 100; historyEntries.value = []; modal.value = ''
     await refreshHistory()
@@ -138,7 +173,8 @@ async function deleteProject() {
     projectSessions.delete(target.id); projectSessions.delete(fallback.id)
     workspace.value = nextWorkspace; projectId.value = fallback.id
     if (desktop) rememberProject(fallback.id)
-    tabs.value = session?.tabs ?? []; activeId.value = session?.activeId ?? ''
+    const remembered = desktop ? startupRequest(fallback.id, workspace.value.requests) : undefined
+    tabs.value = session?.tabs ?? (remembered ? [{ request: clone(remembered) }] : []); activeId.value = session?.activeId ?? remembered?.id ?? ''
     search.value = ''; collapsed.value = []; expandedRequests.value = []; requestLimit.value = 100
     historyEntries.value = []; historyOffset.value = 0; historyMore.value = false; modal.value = ''
     notify(`项目「${target.name}」已删除`)
@@ -148,12 +184,10 @@ async function deleteProject() {
 }
 function projectAction(key: string) { if (key === 'delete') void deleteProject(); else if (key === 'rename') void editProject(false) }
 function addRequest(folder = workspace.value.folders[0] || '默认集合') {
-  if (tabs.value.length >= 12) return notify('最多打开 12 个标签，请先关闭部分标签')
   const request = newRequest(folder); request.timeout = workspace.value.defaultTimeout ?? 30; request.redirects = workspace.value.defaultRedirects ?? true; tabs.value.push({ request }); activeId.value = request.id
 }
 function openRequest(request: ApiRequest) {
   if (!tabs.value.some(tab => tab.request.id === request.id)) {
-    if (tabs.value.length >= 12) return notify('最多打开 12 个标签，请先关闭部分标签')
     tabs.value.push({ request: clone(request) })
   }
   activeId.value = request.id
@@ -193,18 +227,17 @@ async function sendRequest() {
   if (!tab.request.url.trim()) return notify('请输入请求地址')
   const id = crypto.randomUUID(); tab.running = id; tab.responseCollapsed = false; tab.error = ''; tab.response = undefined
   tab.executionEnvironment = workspace.value.activeEnvironment
-  try { tab.response = await invoke<ResponseData>('send_request', { id, projectId: projectId.value, request: clone(tab.request), workspace: executionSnapshot(workspace.value) }); if (tab.response.scripts?.some(report => report.error || report.assertions.some(assertion => !assertion.passed))) responseTab.value = 'scripts'; await refreshHistory() }
+  try { tab.response = await invoke<ResponseData>('send_request', { id, projectId: projectId.value, request: clone(tab.request), workspace: executionSnapshot(workspace.value) }); if (tab.response.scripts?.some(report => report.error || report.assertions.some(assertion => !assertion.passed))) responseTab.value = 'scripts'; if (tab.response.scriptVariables?.length) await applyScriptVariables(tab); await refreshHistory() }
   catch (error) { tab.error = String(error) }
   finally { tab.running = undefined }
 }
-async function applyScriptVariables() {
-  const tab = current.value, variables = tab?.response?.scriptVariables
+async function applyScriptVariables(tab = current.value) {
+  const variables = tab?.response?.scriptVariables
   if (!tab || !variables?.length) return
   const next = clone(workspace.value), environment = next.environments.find(env => env.id === tab.executionEnvironment)
   if (!environment) return notify('本次运行未选择环境，或该环境已被删除')
-  if (await ask(`写入「${environment.name}」个人覆盖？`, `将覆盖以下变量：${variables.map(pair => pair.key).join('、')}。变量值按敏感值存入钥匙串。`) === null) return
   environment.overrides = [...(environment.overrides ?? []).filter(pair => !variables.some(value => value.key === pair.key)), ...clone(variables)]
-  try { await persist(next); notify('提取变量已写入运行环境的个人覆盖') } catch (error) { notify(String(error)) }
+  try { await persist(next); notify(`提取变量已保存到「${environment.name}」个人覆盖`); if (modal.value === 'environment') { const draft = envDraft.value.environments.find(env => env.id === environment.id); if (draft) draft.overrides = [...(draft.overrides ?? []).filter(pair => !variables.some(value => value.key === pair.key)), ...clone(variables)] } } catch (error) { notify(`HTTP 已完成，但变量保存失败：${String(error)}。可点击“保存到个人覆盖”重试，无需重发请求。`) }
 }
 async function cancel() {
   try { if (current.value?.running) await invoke('cancel_request', { id: current.value.running }) }
@@ -218,7 +251,6 @@ async function refreshHistory(append = false) {
   historyOffset.value = offset; historyMore.value = result.length === 30
 }
 async function reuseHistory(entry: HistoryEntry) {
-  if (tabs.value.length >= 12) return notify('最多打开 12 个标签')
   const request = { ...clone(entry.request), id: crypto.randomUUID(), name: `${entry.request.name} · 历史` }
   if (!workspace.value.folders.includes(request.folder)) request.folder = workspace.value.folders.find(id => workspace.value.folderNames?.[id] === request.folder) ?? workspace.value.folders[0] ?? 'default-folder'
   const tab: Tab = { request, response: clone(entry.response) }
@@ -314,7 +346,7 @@ async function applyImport() {
 }
 async function exportBackup() {
   if (!desktop) return notify('请在 Mac 客户端导出备份')
-  if (await ask('导出工作区备份', '导出已保存的集合和环境；已标记敏感值、认证密码及常见敏感参数会清空。URL、描述及自由文本请求体可能包含密钥，请先检查。未保存的标签编辑不会导出。') === null) return
+  if (await ask('导出工作区备份', '导出已保存的集合、环境和脚本库。已标记敏感值、认证密码及常见敏感参数会清空。脚本源码、URL、描述及请求体可能包含密钥，请先检查。未保存的标签编辑不会导出。') === null) return
   try { const destination = await save({ defaultPath: 'smartapi-backup.json', filters: [{ name: 'JSON', extensions: ['json'] }] }); if (destination) { await invoke('export_workspace', { workspace: clone(workspace.value), destination }); notify('备份已导出（敏感值已清空）') } } catch (error) { notify(String(error)) }
 }
 async function restoreBackup() {
@@ -324,7 +356,7 @@ async function restoreBackup() {
     const path = await open({ multiple: false, filters: [{ name: 'SmartAPI 备份', extensions: ['json'] }] })
     if (!path) return
     const next = parseBackup(await invoke<string>('read_import', { path }))
-    if (await ask('替换当前项目配置？', `备份包含 ${next.requests.length} 个请求。当前项目的目录、环境和未保存编辑将被替换，请先导出备份。其他项目及历史保留；密钥需重新填写，脚本默认禁用，请检查后启用。`, undefined, true) === null) return
+    if (await ask('替换当前项目配置？', `备份包含 ${next.requests.length} 个请求和 ${next.scriptLibrary?.length ?? 0} 个库脚本。当前项目的目录、环境、脚本库和未保存编辑将被替换，请先导出备份。其他项目及历史保留。密钥需重新填写，脚本默认禁用，请检查后启用。`, undefined, true) === null) return
     await persist(next); tabs.value = []; activeId.value = ''; modal.value = ''; notify('备份已恢复，请检查环境和认证值')
   } catch (error) { notify(String(error)) }
 }
@@ -372,9 +404,11 @@ onMounted(async () => {
       tabs.value[0]!.request.folder = workspace.value.folders[0] ?? 'default-folder'
       tabs.value[0]!.request.timeout = workspace.value.defaultTimeout ?? 30
       tabs.value[0]!.request.redirects = workspace.value.defaultRedirects ?? true
+      const remembered = startupRequest(projectId.value, workspace.value.requests)
+      if (remembered) { tabs.value = [{ request: clone(remembered) }]; activeId.value = remembered.id }
       await refreshHistory()
       removeCloseListener = await getCurrentWindow().onCloseRequested(async event => {
-        if (tabs.value.some(tab => dirty(tab) || tab.running) || [...projectSessions.values()].some(session => session.tabs.length > 0)) {
+        if (libraryDraft.value || tabs.value.some(tab => dirty(tab) || tab.running) || [...projectSessions.values()].some(session => session.tabs.length > 0)) {
           event.preventDefault()
           if (await ask('退出 SmartAPI？', '未保存的编辑将丢失，正在进行的请求将被中断。', undefined, true) !== null) await getCurrentWindow().destroy()
         }
@@ -390,10 +424,11 @@ onUnmounted(() => { document.removeEventListener('keydown', keydown); removeClos
   <NConfigProvider :theme-overrides="theme" :locale="zhCN" :date-locale="dateZhCN" inline-theme-disabled>
   <div class="app-shell" :inert="switching" :style="{ '--sidebar-width': `${sidebarWidth}px` }">
     <aside class="rail">
-      <div class="brand-mark"><Code2 :size="24"/></div>
+      <div class="brand-mark"><img :src="appLogo" alt="SmartAPI" width="30" height="30"/></div>
       <button :class="{ active: section === 'collection' }" title="接口集合" @click="section = 'collection'"><Layers :size="20"/></button>
       <button :class="{ active: section === 'history' }" title="请求历史" @click="section = 'history'"><History :size="20"/></button>
       <button title="环境管理" @click="openEnvironments"><Globe2 :size="20"/></button>
+      <button title="脚本库" aria-label="脚本库" @click="openLibrary()"><Library :size="20"/></button>
       <div class="rail-spacer"></div>
       <button title="使用说明" @click="modal = 'help'"><CircleHelp :size="20"/></button>
       <button title="设置与备份" @click="modal = 'settings'"><Settings2 :size="20"/></button>
@@ -401,7 +436,7 @@ onUnmounted(() => { document.removeEventListener('keydown', keydown); removeClos
     </aside>
 
     <aside class="sidebar">
-      <header class="brand"><strong>SmartAPI<span> /</span></strong><span class="version">v0.4.2</span></header>
+      <header class="brand"><strong>SmartAPI<span> /</span></strong><span class="version">v0.4.6</span></header>
       <div class="workspace-label"><span class="workspace-icon"><Layers :size="14"/></span><div><strong>个人工作区</strong><small>LOCAL WORKSPACE</small></div><ShieldCheck :size="16" class="muted"/></div>
       <div class="project-selector"><NSelect aria-label="当前项目" :value="projectId" :options="projects.map(project => ({ label: project.name, value: project.id }))" filterable :disabled="switching || saving || tabs.some(tab => tab.running)" @update:value="switchProject"/><button class="icon-button" title="新建项目" :disabled="switching || saving || tabs.some(tab => tab.running)" @click="editProject(true)"><Plus :size="15"/></button><NDropdown trigger="click" :options="[{ label: '重命名项目', key: 'rename' }, { label: '删除项目', key: 'delete', disabled: projects.length <= 1 }]" @select="projectAction"><button class="icon-button" title="项目操作" aria-label="项目操作" :disabled="switching || saving || tabs.some(tab => tab.running)"><MoreHorizontal :size="15"/></button></NDropdown></div>
       <div class="sidebar-search"><NInput v-model:value="search" clearable placeholder="搜索接口或用例…" :input-props="{ 'aria-label': '搜索接口' }"><template #prefix><Search :size="14"/></template></NInput></div>
@@ -425,7 +460,7 @@ onUnmounted(() => { document.removeEventListener('keydown', keydown); removeClos
             </div>
           </div>
           <button v-if="filteredRequests.length > requestLimit" class="text-button" @click="requestLimit += 100">加载更多（已显示 {{ requestLimit }} / {{ filteredRequests.length }}）</button>
-          <div v-if="!workspace.requests.length" class="library-empty"><Code2 :size="28"/><p>让每一次请求<br/>都有迹可循。</p><span>创建请求，或导入已有接口。</span></div>
+          <div v-if="!workspace.requests.length" class="library-empty"><img :src="appLogo" alt="SmartAPI" width="36" height="36"/><p>让每一次请求<br/>都有迹可循。</p><span>创建请求，或导入已有接口。</span></div>
         </template>
         <template v-else>
           <div v-for="entry in historyEntries.filter(item => `${item.request.name} ${item.request.url}`.toLowerCase().includes(search.toLowerCase()))" :key="entry.id" class="history-item"><button @click="reuseHistory(entry)"><div><span class="method" :class="entry.request.method.toLowerCase()">{{ entry.request.method }}</span><strong>{{ entry.request.name }}</strong></div><small>{{ new Date(Number(entry.created)).toLocaleString() }} · {{ entry.response.status }}</small></button><button class="icon-button" title="删除记录" @click="clearHistory(entry.id)"><X :size="12"/></button></div>
@@ -442,7 +477,7 @@ onUnmounted(() => { document.removeEventListener('keydown', keydown); removeClos
       <header class="topbar"><div class="breadcrumb">{{ projects.find(project => project.id === projectId)?.name }} <span>/</span> <strong>{{ current ? folderPath(workspace, current.request.folder) : '开始使用' }}</strong></div><div class="environment-select"><span class="status-dot"></span><NSelect size="small" aria-label="当前环境" :value="workspace.activeEnvironment" :options="[{ label: '无环境', value: '' }, ...workspace.environments.map(env => ({ label: env.name, value: env.id }))]" filterable :disabled="saving" @update:value="switchEnvironment"/><button class="icon-button" title="管理环境变量" @click="openEnvironments"><Settings2 :size="14"/></button></div></header>
       <div v-if="!desktop" class="preview-banner">界面预览模式 · 启动 Mac 客户端后可发送请求、保存数据与访问钥匙串</div>
       <div v-if="fatal" class="fatal-banner">工作区加载失败，已禁止保存以保护原数据：{{ fatal }} <button @click="reload">重试</button></div>
-      <nav class="tabs" aria-label="请求标签"><div v-for="tab in tabs" :key="tab.request.id" class="request-tab" :class="{ active: activeId === tab.request.id }"><button @click="activeId = tab.request.id"><LoaderCircle v-if="tab.running" :size="12" class="spin"/><span v-else class="method" :class="tab.request.method.toLowerCase()">{{ tab.request.method }}</span><span>{{ tab.request.name }}</span><span v-if="dirty(tab)" class="dirty-dot" title="未保存"></span></button><button class="tab-close" title="关闭标签" @click="closeTab(tab)"><X :size="12"/></button></div><button class="icon-button new-tab" title="新建请求 ⌘N" @click="addRequest()"><Plus :size="17"/></button></nav>
+      <div class="tabbar"><nav ref="tabStrip" class="tabs" aria-label="请求标签" @wheel="scrollTabs"><div v-for="tab in tabs" :key="tab.request.id" class="request-tab" :class="{ active: activeId === tab.request.id }"><button :title="tab.request.name" :aria-current="activeId === tab.request.id ? 'page' : undefined" @click="activeId = tab.request.id"><LoaderCircle v-if="tab.running" :size="12" class="spin"/><span v-else class="method" :class="tab.request.method.toLowerCase()">{{ tab.request.method }}</span><span>{{ tab.request.name }}</span><span v-if="dirty(tab)" class="dirty-dot" title="未保存"></span></button><button class="tab-close" title="关闭标签" @click="closeTab(tab)"><X :size="12"/></button></div></nav><button class="icon-button new-tab" title="新建请求 ⌘N" @click="addRequest()"><Plus :size="17"/></button></div>
       <template v-if="current">
         <NSplit class="request-response-split" direction="vertical" :size="responseCollapsed ? 'calc(100% - 40px)' : requestPaneSize" :disabled="responseCollapsed" :resize-trigger-size="responseCollapsed ? 0 : 6" :min="0.25" :max="0.85" @update:size="requestPaneSize = $event">
         <template #resize-trigger><div class="pane-divider horizontal" role="separator" aria-label="调整请求与响应高度" aria-orientation="horizontal" tabindex="0" title="拖动调整高度，双击恢复默认" @dblclick="requestPaneSize = 0.6" @keydown.up.prevent="requestPaneSize = Math.max(0.25, Number(requestPaneSize) - 0.02)" @keydown.down.prevent="requestPaneSize = Math.min(0.85, Number(requestPaneSize) + 0.02)"/></template>
@@ -452,7 +487,7 @@ onUnmounted(() => { document.removeEventListener('keydown', keydown); removeClos
           <div class="url-bar"><NSelect class="method-select" v-model:value="current.request.method" aria-label="HTTP 方法" :options="['GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'HEAD', 'OPTIONS', 'TRACE'].map(value => ({ label: value, value }))"/><input v-model="current.request.url" aria-label="请求 URL" placeholder="https://api.example.com/v1/users 或 {{baseUrl}}/users" spellcheck="false" @keydown.enter="sendRequest"/><NButton v-if="current.running" type="error" secondary @click="cancel"><template #icon><Square :size="13"/></template>取消</NButton><NButton v-else type="primary" :disabled="!ready || !!fatal" @click="sendRequest"><template #icon><Send :size="15"/></template>发送 <kbd>⌘↵</kbd></NButton></div>
           <nav class="editor-tabs" aria-label="请求配置"><button v-for="item in [{ id: 'params', label: 'Params', count: current.request.query.filter(item => item.enabled && item.key).length }, { id: 'headers', label: 'Headers', count: current.request.headers.filter(item => item.enabled && item.key).length }, { id: 'body', label: 'Body', count: 0 }, { id: 'auth', label: 'Auth', count: 0 }, { id: 'scripts', label: '脚本', count: 0 }, { id: 'settings', label: '设置', count: 0 }]" :key="item.id" :class="{ active: editorTab === item.id }" @click="editorTab = item.id">{{ item.label }}<span v-if="item.count" class="count">{{ item.count }}</span><span v-if="item.id === 'body' && current.request.bodyKind !== 'none'" class="tiny-dot"></span><span v-if="item.id === 'auth' && current.request.auth.kind !== 'none'" class="tiny-dot"></span><span v-if="item.id === 'scripts' && current.request.scriptsEnabled" class="tiny-dot"></span></button><button class="curl-action" title="生成当前请求的可执行 cURL 脚本" :disabled="generatingCurl" @click="generateCurl"><Code2 :size="15"/> cURL</button></nav>
           <div class="editor-content" :class="{ 'body-content': editorTab === 'body' }">
-            <ScriptEditor v-if="editorTab === 'scripts'" v-model="current.request" @copy="copyResponse"/>
+            <ScriptEditor v-if="editorTab === 'scripts'" ref="scriptEditor" v-model="current.request" @copy="copyResponse" @choose="openLibrary" @collect="step => openLibrary(undefined, step)"/>
             <template v-if="editorTab === 'params'"><div class="section-caption">Query Parameters <span v-pre>使用 {{变量名}} 引用环境变量</span></div><PairEditor v-model="current.request.query" secrets @error="notify"/></template>
             <template v-if="editorTab === 'headers'"><div class="section-caption">Request Headers <span>常见认证字段自动安全存储</span></div><PairEditor v-model="current.request.headers" secrets @error="notify"/></template>
             <template v-if="editorTab === 'body'">
@@ -480,7 +515,7 @@ onUnmounted(() => { document.removeEventListener('keydown', keydown); removeClos
           <template v-if="current.response">
             <ResponseDetails :key="current.response.id" :response="current.response" :tab="responseTab" @copy="copyResponse"/>
             <div v-if="responseTab === 'scripts'" class="response-scroll script-report"><p class="console-summary">HTTP {{ current.response.status }} · {{ current.response.elapsed }} ms · {{ byteSize(current.response.size) }}<span v-if="current.response.actualRequest"> · {{ current.response.actualRequest.method }} {{ current.response.actualRequest.url }}</span></p><p v-if="!current.response.scripts?.length" class="hint">本次未执行脚本，或正在查看历史（日志仅当前会话保留）。</p><section v-for="(report, reportIndex) in current.response.scripts" :key="reportIndex"><h3>{{ report.phase === 'pre' ? '前置执行' : '后置执行' }}<span v-if="report.name"> · {{ report.name }}</span></h3><p v-if="report.error" class="error-text">HTTP 已完成；脚本失败：{{ report.error }}。后续脚本已停止，请核对结果，不要直接重发写操作。</p><p v-for="(assertion, index) in report.assertions" :key="index" :class="assertion.passed ? 'assert-pass' : 'error-text'">{{ assertion.passed ? '✓' : '✕' }} {{ assertion.name }}</p><pre v-for="(log, index) in report.logs" :key="index">{{ log }}</pre><p v-if="!report.error && !report.assertions.length && !report.logs.length" class="hint">执行完成</p></section></div>
-            <div v-if="responseTab === 'scripts' && current.response.scriptVariables?.length" class="extracted-variables"><span>提取 {{ current.response.scriptVariables.length }} 个变量（值已隐藏）</span><button class="button" :disabled="saving || !!current.running" @click="applyScriptVariables">写入运行环境个人覆盖</button></div>
+            <div v-if="responseTab === 'scripts' && current.response.scriptVariables?.length" class="extracted-variables"><span>提取 {{ current.response.scriptVariables.length }} 个变量 · 后置成功后自动保存到运行环境个人覆盖</span><button class="button" :disabled="saving || !!current.running" @click="applyScriptVariables()">保存到个人覆盖</button><div v-for="variable in current.response.scriptVariables" :key="variable.key" class="extracted-variable"><strong>{{ variable.key }}</strong><code>{{ variable.secret ? '[敏感值已隐藏]' : variable.value }}</code></div></div>
             <div v-if="responseTab === 'headers'" class="response-scroll"><table class="response-headers"><tbody><tr v-for="([key, value], index) in current.response.headers" :key="index"><th>{{ key }}</th><td>{{ value }}</td></tr></tbody></table></div>
             <template v-if="responseTab === 'body'">
               <div v-if="current.response.truncated" class="limit-banner">仅预览前 256 KiB，完整内容已缓存在本机。可另存原始响应。</div>
@@ -494,12 +529,13 @@ onUnmounted(() => { document.removeEventListener('keydown', keydown); removeClos
         </template>
         </NSplit>
       </template>
-      <div v-else class="response-empty welcome"><Code2 :size="42"/><h2>少一点负担，多一点专注。</h2><p>你的本地 API 调试工作台。</p><button class="button send" @click="addRequest()"><Plus :size="16"/> 新建请求</button></div>
-      <footer class="statusbar"><span><span class="status-dot"></span> {{ desktop ? '本地模式' : '界面预览' }}</span><span>{{ workspace.requests.length }} 个接口 <span class="status-divider">|</span> {{ tabs.length }} / 12 个标签</span><span class="flex-spacer"></span><span>Rust 驱动 <span class="status-divider">·</span> 为专注而轻</span></footer>
+      <div v-else class="response-empty welcome"><img :src="appLogo" alt="SmartAPI" width="64" height="64"/><h2>少一点负担，多一点专注。</h2><p>你的本地 API 调试工作台。</p><button class="button send" @click="addRequest()"><Plus :size="16"/> 新建请求</button></div>
+      <footer class="statusbar"><span><span class="status-dot"></span> {{ desktop ? '本地模式' : '界面预览' }}</span><span>{{ workspace.requests.length }} 个接口 <span class="status-divider">|</span> {{ tabs.length }} 个标签</span><span class="flex-spacer"></span><span>Rust 驱动 <span class="status-divider">·</span> 为专注而轻</span></footer>
     </main>
   </div>
 
-  <NModal :show="!!modal" preset="card" class="workspace-modal" :class="{ 'environment-modal': modal === 'environment' }" :style="{ width: ['environment', 'import', 'curl'].includes(modal) ? '960px' : '560px' }" :title="{ curl: '生成 cURL 脚本', folder: '目录设置', environment: '环境与变量', import: '导入接口', settings: '设置与备份', help: '轻量，但不将就。' }[modal]" :mask-closable="false" :close-on-esc="!question" @update:show="value => { if (!value) modal = '' }">
+  <NModal :show="!!modal" preset="card" class="workspace-modal" :class="{ 'environment-modal': modal === 'environment' }" :style="{ width: ['environment', 'import', 'curl', 'library'].includes(modal) ? '960px' : '560px' }" :title="{ library: '脚本库', curl: '生成 cURL 脚本', folder: '目录设置', environment: '环境与变量', import: '导入接口', settings: '设置与备份', help: '轻量，但不将就。' }[modal]" :mask-closable="false" :closable="!libraryDraft" :close-on-esc="!question && !libraryDraft" @update:show="value => { if (!value) modal = '' }">
+    <ScriptLibrary v-if="modal === 'library'" v-model:draft="libraryDraft" :entries="workspace.scriptLibrary ?? []" :phase="libraryPhase" :saving="saving" :persist="saveLibrary" @choose="chooseScript" @close="modal = ''"/>
     <div v-if="modal === 'environment' && envId === 'global'" class="project-defaults"><label>新请求默认超时 <NInputNumber :value="envDraft.defaultTimeout" :min="1" :max="300" :precision="0" :input-props="{ 'aria-label': '项目默认超时' }" @update:value="value => envDraft.defaultTimeout = value ?? 30"/> 秒</label><label><NSwitch v-model:value="envDraft.defaultRedirects" size="small" aria-label="新请求默认跟随重定向"/> 新请求默认跟随重定向</label></div>
     <form v-if="modal === 'folder'" class="auth-form" @submit.prevent="saveFolder"><label>目录名称<NInput v-model:value="folderDraft.name" :maxlength="80" :input-props="{ required: true, 'aria-label': '目录名称' }"/></label><label>父目录<NSelect v-model:value="folderDraft.parent" filterable aria-label="父目录" :options="[{ label: '项目根目录', value: '' }, ...workspace.folders.filter(id => !descendants(workspace, folderDraft.id).includes(id)).map(id => ({ label: folderPath(workspace, id), value: id }))]"/></label><div v-if="folderDraft.id" class="backup-actions"><NButton :disabled="saving" @click="reorderFolder(-1)">同级上移</NButton><NButton :disabled="saving" @click="reorderFolder(1)">同级下移</NButton></div><footer><span class="hint">重命名和移动保留目录及请求标识。</span><NButton type="primary" attr-type="submit" :loading="saving">保存目录</NButton></footer></form>
     <template v-if="modal === 'environment'">

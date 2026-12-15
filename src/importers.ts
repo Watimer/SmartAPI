@@ -1,6 +1,7 @@
 import { parse } from 'yaml'
 import { newRequest, type ApiRequest, type Pair, type Workspace } from './types'
 import { normalizeWorkspace } from './folders'
+import { validateScriptLibrary } from './scriptSteps'
 
 export interface ImportResult { requests: ApiRequest[]; warnings: string[] }
 const field = (key: string, value = ''): Pair => ({ key, value, enabled: true })
@@ -196,6 +197,8 @@ export function parseBackup(input: string): Workspace {
   const data = JSON.parse(input)
   if ((data?.defaultTimeout !== undefined && (!Number.isInteger(data.defaultTimeout) || data.defaultTimeout < 1 || data.defaultTimeout > 300)) || (data?.defaultRedirects !== undefined && typeof data.defaultRedirects !== 'boolean')) throw new Error('项目默认配置无效')
   if (data?.version !== 1 || !Array.isArray(data.requests) || !Array.isArray(data.folders) || !Array.isArray(data.environments) || !Array.isArray(data.globals) || typeof data.activeEnvironment !== 'string') throw new Error('不是有效的 SmartAPI v1 备份')
+  if (data.scriptLibrary === undefined) data.scriptLibrary = []
+  validateScriptLibrary(data.scriptLibrary)
   const validPairs = (items: any): boolean => Array.isArray(items) && items.every(item => item && typeof item.key === 'string' && typeof item.value === 'string' && typeof item.enabled === 'boolean' && (item.secret === undefined || typeof item.secret === 'boolean') && (item.file === undefined || typeof item.file === 'boolean'))
   const ids = new Set<string>()
   for (const request of data.requests) {

@@ -1,5 +1,6 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
-import { rememberProject, startupProject } from './projectPreference'
+import { rememberProject, startupProject, rememberRequest, startupRequest } from './projectPreference'
+import { newRequest } from './types'
 
 afterEach(() => vi.unstubAllGlobals())
 
@@ -23,5 +24,27 @@ describe('last opened project', () => {
     vi.stubGlobal('localStorage', { getItem: () => { throw new Error('blocked') }, setItem: () => { throw new Error('blocked') } })
     expect(startupProject(projects)).toBe('default')
     expect(() => rememberProject('hospital')).not.toThrow()
+  })
+})
+
+describe('last selected request', () => {
+  it('restores saved definitions by project without persisting request contents', () => {
+    const values = new Map<string, string>()
+    vi.stubGlobal('localStorage', { getItem: (key: string) => values.get(key) ?? null, setItem: (key: string, value: string) => values.set(key, value) })
+    const first = { ...newRequest(), id: 'first', name: 'saved request' }
+    const second = { ...newRequest(), id: 'second' }
+    rememberRequest('one', first.id)
+    rememberRequest('two', second.id)
+    expect(startupRequest('one', [first, second])).toEqual(first)
+    expect(startupRequest('two', [first, second])).toEqual(second)
+    expect(startupRequest('one', [second])).toBeUndefined()
+    expect([...values.values()]).toEqual(['first', 'second'])
+    rememberRequest('one', '')
+    expect(startupRequest('one', [first])).toBeUndefined()
+  })
+  it('ignores unavailable storage', () => {
+    vi.stubGlobal('localStorage', { getItem: () => { throw new Error('blocked') }, setItem: () => { throw new Error('blocked') } })
+    expect(() => rememberRequest('one', 'first')).not.toThrow()
+    expect(startupRequest('one', [])).toBeUndefined()
   })
 })

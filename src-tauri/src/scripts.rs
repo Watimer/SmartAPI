@@ -21,6 +21,7 @@ pub struct ScriptOutput {
     pub report: ScriptReport,
 }
 
+#[cfg(test)]
 pub fn run(
     source: &str,
     phase: &str,
@@ -28,6 +29,18 @@ pub fn run(
     variables: HashMap<String, String>,
     response: Option<ResponseData>,
     cancel: CancellationToken,
+) -> ScriptOutput {
+    run_with_secrets(source, phase, request, variables, response, cancel, &Default::default())
+}
+
+pub fn run_with_secrets(
+    source: &str,
+    phase: &str,
+    request: ApiRequest,
+    variables: HashMap<String, String>,
+    response: Option<ResponseData>,
+    cancel: CancellationToken,
+    secret_keys: &std::collections::HashSet<String>,
 ) -> ScriptOutput {
     let mut result = ScriptOutput {
         request: request.clone(),
@@ -93,8 +106,10 @@ pub fn run(
         Err(error) => result.report.error = Some(error),
     }
     let mut secrets: Vec<String> = variables
-        .values()
-        .chain(result.variables.values())
+        .iter()
+        .chain(result.variables.iter())
+        .filter(|(key, _)| secret_keys.contains(*key) || crate::model::sensitive(key))
+        .map(|(_, value)| value)
         .filter(|value| !value.is_empty())
         .cloned()
         .collect();
@@ -144,6 +159,38 @@ mod tests {
     fn request() -> ApiRequest {
         serde_json::from_value(serde_json::json!({"id":"test","name":"test","folder":"test","method":"GET","url":"http://localhost","description":"","query":[],"headers":[],"bodyKind":"none","body":"","form":[],"auth":{"kind":"none","token":"","username":"","password":"","key":"","value":"","location":"header"},"timeout":30,"redirects":true})).unwrap()
     }
+    #[test]
+    fn pm_compatibility_extracts_response_and_updates_request_copy() {
+        let response: ResponseData = serde_json::from_value(serde_json::json!({"id":"test","status":200,"elapsed":1,"size":16,"headers":[],"preview":"{\"pose\":[1,2,3]}","truncated":false,"binary":false})).unwrap();
+        let output = run("const data = pm.response.json(); pm.environment.set('pose', JSON.stringify(data.pose)); pm.environment.set('discard', 'temporary'); pm.environment.unset('discard'); pm.test('status', () => api.assert(pm.response.code === 200)); console.log(pm.environment.get('pose'));", "post", request(), HashMap::new(), Some(response), CancellationToken::new());
+        assert!(output.report.error.is_none(), "{:?}", output.report.error);
+        assert_eq!(output.variables["pose"], "[1,2,3]");
+        assert!(!output.variables.contains_key("discard"));
+        assert!(output.report.assertions[0].passed);
+        assert_eq!(output.report.logs, vec!["[1,2,3]"]);
+        let output = run("pm.request.body.raw = JSON.stringify({pose: JSON.parse(pm.environment.get('pose'))}); api.assert(pm.request.body.raw === api.request.body);", "pre", request(), output.variables, None, CancellationToken::new());
+        assert!(output.report.error.is_none(), "{:?}", output.report.error);
+        assert_eq!(output.request.body, r#"{"pose":[1,2,3]}"#);
+    }
+
+    #[test]
+    fn pm_compatibility_rejects_truncated_response_and_unsupported_methods() {
+        let response: ResponseData = serde_json::from_value(serde_json::json!({"id":"test","status":200,"elapsed":1,"size":400000,"headers":[],"preview":"{}","truncated":true,"binary":false})).unwrap();
+        let output = run("pm.response.json();", "post", request(), HashMap::new(), Some(response), CancellationToken::new());
+        assert!(output.report.error.unwrap().contains("完整文本"));
+        for source in ["pm.sendRequest('http://localhost');", "pm.execution.setNextRequest('next');", "pm.expect(1).to.equal(1);"] {
+            let output = run(source, "pre", request(), HashMap::new(), None, CancellationToken::new());
+            assert!(output.report.error.unwrap().contains("暂不支持 pm."));
+        }
+    }
+
+    #[test]
+    fn ordinary_values_are_visible_but_credentials_and_marked_secrets_are_hidden() {
+        let output = run_with_secrets("api.variables.set('positionLeft', '[1,2,3]'); api.variables.set('token', 'new-token'); console.log('positionLeft =', api.variables.get('positionLeft')); console.log(api.variables.get('privateValue'), api.variables.get('token'));", "post", request(), HashMap::from([("privateValue".into(), "private-value".into())]), None, CancellationToken::new(), &std::collections::HashSet::from(["privateValue".into()]));
+        assert!(output.report.error.is_none());
+        assert_eq!(output.report.logs, vec!["positionLeft = [1,2,3]", "[已隐藏] [已隐藏]"]);
+    }
+
     #[test]
     fn pre_script_changes_only_execution_copy_and_redacts_logs() {
         let output = run("api.variables.set('token', 'private'); api.request.url += '/users'; console.log(api.variables.get('token')); api.test('works', () => api.assert(true));", "pre", request(), HashMap::new(), None, CancellationToken::new());

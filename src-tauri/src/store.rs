@@ -430,12 +430,18 @@ mod tests {
         let mut workspace: Workspace = serde_json::from_value(serde_json::json!({"version":1,"folders":[],"requests":[],"globals":[],"environments":[],"activeEnvironment":""})).unwrap();
         store.save("default", &workspace).unwrap();
         workspace.folders.push("only-second".into());
+        workspace.script_library.push(crate::model::LibraryScript {
+            id: "template".into(),
+            name: "脚本".into(),
+            source: "console.log(1)".into(),
+        });
         store.save(&project.id, &workspace).unwrap();
-        assert!(store.load("default").unwrap().unwrap().folders.is_empty());
-        assert_eq!(
-            store.load(&project.id).unwrap().unwrap().folders,
-            vec!["only-second"]
-        );
+        let first = store.load("default").unwrap().unwrap();
+        let second = store.load(&project.id).unwrap().unwrap();
+        assert!(first.script_library.is_empty());
+        assert_eq!(second.script_library, workspace.script_library);
+        assert!(first.folders.is_empty());
+        assert_eq!(second.folders, vec!["only-second"]);
         assert!(store.load("missing").is_err());
         let id = uuid::Uuid::new_v4().to_string();
         store.db.lock().unwrap().execute("INSERT INTO history(id,created,data,size,project_id) VALUES(?1,1,'{}',1,'default')", [&id]).unwrap();
@@ -526,6 +532,11 @@ mod tests {
             folders: vec!["test".into()],
             folder_names: HashMap::new(),
             folder_parents: HashMap::new(),
+            script_library: vec![crate::model::LibraryScript {
+                id: "test".into(),
+                name: "测试脚本".into(),
+                source: "console.log('test')".into(),
+            }],
             requests: vec![serde_json::from_value(serde_json::json!({
                 "id":"scripts","name":"scripts","folder":"test","method":"GET","url":"http://localhost","description":"","query":[],"headers":[],"bodyKind":"none","body":"","form":[],"auth":{"kind":"none","token":"","username":"","password":"","key":"","value":"","location":"header"},"timeout":30,"redirects":true,"scriptsEnabled":true,
                 "preScripts":[{"id":"first","name":"first","source":"api.variables.set('ready', 'yes');","enabled":true,"kind":"javascript"},{"id":"second","name":"second","source":"throw 1;","enabled":false,"kind":"javascript"}],"postScripts":[]
@@ -545,6 +556,7 @@ mod tests {
             .load("default")
             .unwrap()
             .unwrap();
+        assert_eq!(reloaded.script_library, workspace.script_library);
         assert_eq!(
             serde_json::to_value(&reloaded.requests).unwrap(),
             serde_json::to_value(&workspace.requests).unwrap()

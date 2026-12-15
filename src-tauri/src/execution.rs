@@ -13,13 +13,14 @@ pub async fn run_phase(
     variables: std::collections::HashMap<String, String>,
     response: Option<ResponseData>,
     cancel: CancellationToken,
+    secret_keys: std::collections::HashSet<String>,
 ) -> Result<scripts::ScriptOutput, String> {
     if step.kind != "javascript" {
         return Err("仅支持 JavaScript 前后置脚本；旧 Shell 文本已保留，请修改后再启用".into());
     }
     let phase = phase.to_owned();
     tokio::task::spawn_blocking(move || {
-        let mut output = scripts::run(&step.source, &phase, request, variables, response, cancel);
+        let mut output = scripts::run_with_secrets(&step.source, &phase, request, variables, response, cancel, &secret_keys);
         output.report.name = Some(step.name);
         output
     })
@@ -80,13 +81,20 @@ pub async fn execute(
     cancel: CancellationToken,
 ) -> Result<ResponseData, String> {
     let mut variables = http::variables(workspace);
+    let mut secret_keys = std::collections::HashSet::new();
+    for pair in workspace.globals.iter().chain(workspace.environments.iter().filter(|environment| environment.id == workspace.active_environment).flat_map(|environment| environment.variables.iter().chain(environment.overrides.iter()))) {
+        if pair.enabled && !pair.key.is_empty() {
+            if (pair.secret && !pair.value.is_empty()) || crate::model::sensitive(&pair.key) { secret_keys.insert(pair.key.clone()); }
+            else { secret_keys.remove(&pair.key); }
+        }
+    }
     let mut effective = request.clone();
     let mut reports = vec![];
     let pre_steps = selected_steps(&request, true)?;
     let post_steps = selected_steps(&request, false)?;
     for step in pre_steps {
         let name = step.name.clone();
-        let output = run_phase("pre", step, effective, variables, None, cancel.clone()).await?;
+        let output = run_phase("pre", step, effective, variables, None, cancel.clone(), secret_keys.clone()).await?;
         if let Some(error) = output.report.error {
             return Err(format!("前置脚本「{name}」失败，未发送 HTTP 请求：{error}"));
         }
@@ -116,6 +124,7 @@ pub async fn execute(
                 variables.clone(),
                 Some(response.clone()),
                 cancel.clone(),
+                secret_keys.clone(),
             )
             .await
             {
@@ -150,10 +159,10 @@ pub async fn execute(
                 .into_iter()
                 .filter(|(key, value)| before.get(key) != Some(value))
                 .map(|(key, value)| crate::model::Pair {
+                    secret: secret_keys.contains(&key) || crate::model::sensitive(&key),
                     key,
                     value,
                     enabled: true,
-                    secret: true,
                     file: false,
                 })
                 .collect();
@@ -254,6 +263,7 @@ mod tests {
             vec!["first", "second", "extract", "verify"]
         );
         assert_eq!(response.script_variables[0].value, "two");
+        assert!(!response.script_variables[0].secret);
         request.post_scripts.as_mut().unwrap().push(step(
             "failure",
             "api.test('failed', () => api.assert(false));",

@@ -38,6 +38,33 @@
     },
   });
   Object.defineProperty(globalThis, 'api', { value: api });
+  const compatible = (name, members) => new Proxy(Object.freeze(members), {
+    get: (target, key) => {
+      if (typeof key === 'symbol' || Object.prototype.hasOwnProperty.call(target, key)) return Reflect.get(target, key);
+      throw new Error(`暂不支持 ${name}.${String(key)}，请使用 SmartAPI 的 api 接口改写脚本`);
+    },
+  });
+  const environment = compatible('pm.environment', {
+    get: api.variables.get, set: api.variables.set, unset: api.variables.unset,
+  });
+  const requestBody = compatible('pm.request.body', {
+    get raw() { return input.request.body; },
+    set raw(value) { input.request.body = String(value); },
+  });
+  const pm = compatible('pm', {
+    environment,
+    variables: environment,
+    request: compatible('pm.request', {
+      body: requestBody,
+      get method() { return input.request.method; },
+    }),
+    response: response ? compatible('pm.response', {
+      code: response.status, responseTime: response.elapsed,
+      json: api.response.json, text: api.response.text,
+    }) : undefined,
+    test: api.test,
+  });
+  Object.defineProperty(globalThis, 'pm', { value: pm });
   Object.defineProperty(globalThis, 'console', { value: Object.freeze({ log, info: log, warn: log, error: log }) });
   Object.defineProperty(globalThis, '__result', { value: () => stringify({ request: input.request, variables, logs, assertions }) });
   delete globalThis.__input;

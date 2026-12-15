@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { computed, nextTick, ref, watch } from 'vue'
-import { Copy, Undo2, WrapText } from 'lucide-vue-next'
+import { Copy, Undo2, WandSparkles, WrapText } from 'lucide-vue-next'
 import { formatJson, highlightJson, type PayloadMode } from '../payload'
 
 const props = defineProps<{ modelValue: string; kind: string; label?: string }>()
@@ -21,6 +21,14 @@ function present(source: string) {
   } catch (reason) { draft.value = source; error.value = (reason as Error).message }
 }
 function selectMode(value: PayloadMode) { mode.value = value; present(props.modelValue); void nextTick(syncScroll) }
+function formatBody() {
+  try {
+    const before = props.modelValue, after = formatJson(before, 'pretty')
+    mode.value = 'pretty'; error.value = ''; copied.value = false; draft.value = after
+    if (before !== after) { previous.value = { before, after }; emit('update:modelValue', after) }
+    void nextTick(syncScroll)
+  } catch (reason) { error.value = (reason as Error).message }
+}
 function edit(event: Event) {
   error.value = ''; copied.value = false
   const after = (event.target as HTMLTextAreaElement).value
@@ -48,10 +56,11 @@ watch(wrap, () => void nextTick(syncScroll))
     <div class="payload-toolbar">
       <span class="code-language">{{ json ? 'JSON' : 'TEXT' }}</span>
       <div v-if="json" class="segmented-control" aria-label="请求报文显示方式">
-        <button v-for="option in ([['pretty', '格式化'], ['raw', '原文'], ['compact', '紧凑']] as const)" :key="option[0]" :class="{ active: mode === option[0] }" :aria-pressed="mode === option[0]" @click="selectMode(option[0])">{{ option[1] }}</button>
+        <button v-for="option in ([['pretty', '美化'], ['raw', '原文'], ['compact', '紧凑']] as const)" :key="option[0]" :class="{ active: mode === option[0] }" :aria-pressed="mode === option[0]" @click="selectMode(option[0])">{{ option[1] }}</button>
       </div>
       <span class="payload-meta">{{ lines }} 行</span>
       <span class="flex-spacer"></span>
+      <button class="payload-format" aria-label="格式化请求报文" title="格式化 JSON 请求正文（4 空格），保存请求后持久化" :disabled="!modelValue.trim()" @click="formatBody"><WandSparkles :size="14"/>格式化</button>
       <button class="icon-button" title="撤销上次编辑" :disabled="!previous || modelValue !== previous.after" @click="undo"><Undo2 :size="14"/></button>
       <button class="icon-button" title="自动换行" :class="{ selected: wrap }" :aria-pressed="wrap" @click="wrap = !wrap"><WrapText :size="15"/></button>
       <button class="code-action" @click="copy"><Copy :size="13"/> {{ copied ? '已复制' : '复制' }}</button>

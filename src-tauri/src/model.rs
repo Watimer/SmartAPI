@@ -90,6 +90,13 @@ pub struct Project {
     pub name: String,
 }
 
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+pub struct LibraryScript {
+    pub id: String,
+    pub name: String,
+    pub source: String,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Workspace {
@@ -100,6 +107,8 @@ pub struct Workspace {
     #[serde(default)]
     pub folder_parents: std::collections::HashMap<String, String>,
     pub requests: Vec<ApiRequest>,
+    #[serde(default)]
+    pub script_library: Vec<LibraryScript>,
     pub globals: Vec<Pair>,
     pub environments: Vec<Environment>,
     pub active_environment: String,

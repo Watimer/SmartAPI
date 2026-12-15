@@ -5,12 +5,14 @@ import { emptyWorkspace, newRequest } from './types'
 describe('execution snapshot', () => {
   it('excludes project requests and inactive environments while keeping variable layers', () => {
     const workspace = emptyWorkspace()
+    workspace.scriptLibrary = [{ id: 'script', name: 'unused', source: 'throw 1' }]
     workspace.globals = [{ key: 'token', value: 'global-demo', enabled: true, secret: true }]
     workspace.environments[0]!.overrides = [{ key: 'token', value: 'personal-demo', enabled: true, secret: true }]
     workspace.environments.push({ id: 'other', name: 'Other', variables: [{ key: 'token', value: 'unused-demo', enabled: true }] })
     workspace.requests = Array.from({ length: 321 }, () => ({ ...newRequest(), body: 'x'.repeat(8192) }))
     const snapshot = executionSnapshot(workspace)
     expect(snapshot.requests).toEqual([])
+    expect(snapshot.scriptLibrary).toBeUndefined()
     expect(snapshot.folders).toEqual([])
     expect(snapshot.environments).toEqual([workspace.environments[0]])
     expect(snapshot.globals).toEqual(workspace.globals)

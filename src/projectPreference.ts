@@ -1,4 +1,4 @@
-import type { Project } from './types'
+import type { ApiRequest, Project } from './types'
 
 const key = 'apitool.lastProjectId'
 
@@ -12,4 +12,15 @@ export function startupProject(projects: Project[]): string {
 
 export function rememberProject(id: string) {
   try { localStorage.setItem(key, id) } catch {}
+}
+
+export function rememberRequest(projectId: string, requestId: string) {
+  try { localStorage.setItem(`apitool.lastRequest.${projectId}`, requestId) } catch {}
+}
+
+export function startupRequest(projectId: string, requests: ApiRequest[]): ApiRequest | undefined {
+  try {
+    const id = localStorage.getItem(`apitool.lastRequest.${projectId}`)
+    return requests.find(request => request.id === id)
+  } catch { return undefined }
 }
