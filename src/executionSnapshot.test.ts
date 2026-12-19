@@ -1,8 +1,27 @@
 import { describe, expect, it } from 'vitest'
 import { executionSnapshot } from './executionSnapshot'
 import { emptyWorkspace, newRequest } from './types'
+import { appendScript } from './scriptSteps'
 
 describe('execution snapshot', () => {
+  it('includes only direct enabled targets and never their nested operations', () => {
+    const workspace = emptyWorkspace()
+    const [owner, query, other] = [newRequest(), newRequest(), newRequest()]
+    workspace.requests = [owner, query, other]
+    query.scriptsEnabled = true
+    query.postScript = 'throw 1'
+    appendScript(query, 'preScripts', 'call').action!.targetId = other.id
+    appendScript(owner, 'postScripts', 'poll').action!.targetId = query.id
+    const disabled = appendScript(owner, 'preScripts', 'call')
+    disabled.action!.targetId = other.id
+    disabled.enabled = false
+    expect(executionSnapshot(workspace, owner).requests).toEqual([])
+    owner.scriptsEnabled = true
+    const saved = executionSnapshot(workspace, owner).requests
+    expect(saved).toHaveLength(1)
+    expect(saved[0]).toMatchObject({ id: query.id, preScripts: [], postScript: '', scriptsEnabled: false })
+    expect(query.preScripts).toHaveLength(1)
+  })
   it('excludes project requests and inactive environments while keeping variable layers', () => {
     const workspace = emptyWorkspace()
     workspace.scriptLibrary = [{ id: 'script', name: 'unused', source: 'throw 1' }]

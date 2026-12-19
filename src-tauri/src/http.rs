@@ -91,10 +91,25 @@ pub async fn execute(
     client: &reqwest::Client,
     cancel: CancellationToken,
 ) -> Result<ResponseData, String> {
+    let path = cache.join(id);
+    let result = send(request, vars, id, Some(&path), client, cancel).await;
+    if result.is_err() {
+        let _ = tokio::fs::remove_file(path).await;
+    }
+    result
+}
+
+pub async fn send(
+    request: &ApiRequest,
+    vars: &HashMap<String, String>,
+    id: &str,
+    path: Option<&Path>,
+    client: &reqwest::Client,
+    cancel: CancellationToken,
+) -> Result<ResponseData, String> {
     if !(1..=300).contains(&request.timeout) {
         return Err("超时必须为 1–300 秒".into());
     }
-    let path = cache.join(id);
     let operation = async {
         let started = Instant::now();
         let url = expand(&request.url, vars)?;
@@ -266,9 +281,14 @@ pub async fn execute(
         {
             return Err("响应超过 100 MiB 上限，请使用专用下载工具".into());
         }
-        let mut file = tokio::fs::File::create(&path)
-            .await
-            .map_err(|error| error.to_string())?;
+        let mut file = match path {
+            Some(path) => Some(
+                tokio::fs::File::create(path)
+                    .await
+                    .map_err(|error| error.to_string())?,
+            ),
+            None => None,
+        };
         let mut stream = response.bytes_stream();
         let mut size = 0u64;
         let mut preview = Vec::new();
@@ -278,13 +298,19 @@ pub async fn execute(
             if size > RESPONSE_LIMIT {
                 return Err("响应超过 100 MiB 上限，已停止接收".into());
             }
-            file.write_all(&chunk)
-                .await
-                .map_err(|error| error.to_string())?;
+            if let Some(file) = &mut file {
+                file.write_all(&chunk)
+                    .await
+                    .map_err(|error| error.to_string())?;
+            } else if size > PREVIEW_LIMIT as u64 {
+                return Err("子接口响应超过 256 KiB，已停止处理".into());
+            }
             let take = chunk.len().min(PREVIEW_LIMIT - preview.len());
             preview.extend_from_slice(&chunk[..take]);
         }
-        file.flush().await.map_err(|error| error.to_string())?;
+        if let Some(mut file) = file {
+            file.flush().await.map_err(|error| error.to_string())?;
+        }
         binary |= preview.contains(&0);
         Ok(ResponseData {
             actual_request: Some(actual_request),
@@ -304,15 +330,11 @@ pub async fn execute(
             binary,
         })
     };
-    let result = tokio::select! {
+    tokio::select! {
         biased;
         _ = cancel.cancelled() => Err("请求已取消".into()),
         result = tokio::time::timeout(Duration::from_secs(request.timeout.clamp(1, 300)), operation) => result.unwrap_or_else(|_| Err("请求超时".into())),
-    };
-    if result.is_err() {
-        let _ = tokio::fs::remove_file(path).await;
     }
-    result
 }
 
 fn network_error(error: reqwest::Error) -> String {
@@ -463,6 +485,9 @@ mod tests {
             key: "q".into(),
             value: "hello world&".into(),
             enabled: true,
+            name: String::new(),
+            default_value: String::new(),
+            description: String::new(),
             secret: false,
             file: false,
         });
@@ -579,6 +604,9 @@ mod tests {
             key: "attachment".into(),
             value: upload.to_string_lossy().into_owned(),
             enabled: true,
+            name: String::new(),
+            default_value: String::new(),
+            description: String::new(),
             secret: false,
             file: true,
         });

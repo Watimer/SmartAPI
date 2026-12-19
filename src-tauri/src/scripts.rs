@@ -13,12 +13,22 @@ struct Output {
     variables: HashMap<String, String>,
     logs: Vec<String>,
     assertions: Vec<Assertion>,
+    decision: Option<Decision>,
+    writes: Vec<String>,
+}
+
+#[derive(Deserialize)]
+pub struct Decision {
+    pub state: String,
+    pub message: String,
 }
 
 pub struct ScriptOutput {
     pub request: ApiRequest,
     pub variables: HashMap<String, String>,
     pub report: ScriptReport,
+    pub decision: Option<Decision>,
+    pub writes: Vec<String>,
 }
 
 #[cfg(test)]
@@ -43,6 +53,8 @@ pub fn run_with_secrets(
     secret_keys: &std::collections::HashSet<String>,
 ) -> ScriptOutput {
     let mut result = ScriptOutput {
+        decision: None,
+        writes: vec![],
         request: request.clone(),
         variables: variables.clone(),
         report: ScriptReport {
@@ -70,7 +82,7 @@ pub fn run_with_secrets(
         })));
         let context = Context::full(&runtime).map_err(|error| error.to_string())?;
         context.with(|ctx| {
-            let input = serde_json::to_string(&serde_json::json!({"request": request, "variables": variables, "response": response})).map_err(|error| error.to_string())?;
+            let input = serde_json::to_string(&serde_json::json!({"request": request, "variables": variables, "response": response, "poll": phase == "poll"})).map_err(|error| error.to_string())?;
             ctx.globals().set("__input", input).map_err(|error| error.to_string())?;
             let script = format!("(function() {{ 'use strict';\n{source}\n}})()");
             let execution = ctx.eval::<(), _>(include_str!("script_sdk.js")).and_then(|_| ctx.eval::<rquickjs::Value, _>(script));
@@ -102,6 +114,8 @@ pub fn run_with_secrets(
             result.variables = output.variables;
             result.report.logs = output.logs;
             result.report.assertions = output.assertions;
+            result.decision = output.decision;
+            result.writes = output.writes;
         }
         Err(error) => result.report.error = Some(error),
     }
@@ -143,6 +157,9 @@ pub fn run_with_secrets(
     };
     for log in &mut result.report.logs {
         redact(log);
+    }
+    if let Some(decision) = &mut result.decision {
+        redact(&mut decision.message);
     }
     for assertion in &mut result.report.assertions {
         redact(&mut assertion.name);

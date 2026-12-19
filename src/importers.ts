@@ -1,10 +1,10 @@
 import { parse } from 'yaml'
 import { newRequest, type ApiRequest, type Pair, type Workspace } from './types'
 import { normalizeWorkspace } from './folders'
-import { validateScriptLibrary } from './scriptSteps'
+import { validateScriptLibrary, validStep } from './scriptSteps'
 
-export interface ImportResult { requests: ApiRequest[]; warnings: string[] }
-const field = (key: string, value = ''): Pair => ({ key, value, enabled: true })
+export interface ImportResult { requests: ApiRequest[]; warnings: string[]; globals?: Pair[] }
+const field = (key: string, value = '', metadata: Partial<Pick<Pair, 'name' | 'defaultValue' | 'description'>> = {}): Pair => ({ key, value, enabled: true, ...metadata })
 const text = (value: unknown): string => typeof value === 'string' ? value : value == null ? '' : JSON.stringify(value)
 const methods = ['get', 'post', 'put', 'patch', 'delete', 'head', 'options', 'trace']
 
@@ -101,6 +101,111 @@ export function importCurl(input: string): ImportResult {
   return { requests: [request], warnings }
 }
 
+function postmanValue(value: unknown): string {
+  if (Array.isArray(value)) return postmanValue(value[0])
+  if (value && typeof value === 'object' && 'value' in value) return text((value as { value?: unknown }).value)
+  return text(value)
+}
+
+function postmanHeaders(items: unknown): Pair[] {
+  if (!Array.isArray(items)) return []
+  return items.flatMap(item => {
+    if (!item || typeof item !== 'object') return []
+    const header = item as { key?: unknown; value?: unknown; disabled?: unknown; description?: unknown }
+    if (typeof header.key !== 'string' || !header.key.trim()) return []
+    return [{ ...field(header.key, postmanValue(header.value), { description: text(header.description) }), enabled: header.disabled !== true }]
+  })
+}
+
+function postmanAuth(raw: any, warnings: Set<string>): ApiRequest['auth'] {
+  const auth = { kind: 'none' as const, token: '', username: '', password: '', key: 'X-API-Key', value: '', location: 'header' as const }
+  if (!raw || typeof raw !== 'object' || typeof raw.type !== 'string') return auth
+  if (raw.type === 'bearer') return { ...auth, kind: 'bearer', token: postmanValue(raw.bearer) }
+  if (raw.type === 'basic') return { ...auth, kind: 'basic', username: postmanValue(raw.basic?.find?.((item: any) => item.key === 'username')?.value), password: postmanValue(raw.basic?.find?.((item: any) => item.key === 'password')?.value) }
+  if (raw.type === 'apikey') {
+    const key = postmanValue(raw.apikey?.find?.((item: any) => item.key === 'key')?.value)
+    const value = postmanValue(raw.apikey?.find?.((item: any) => item.key === 'value')?.value)
+    const location = postmanValue(raw.apikey?.find?.((item: any) => item.key === 'in')?.value)
+    return { ...auth, kind: 'apiKey', key: key || auth.key, value, location: location === 'query' ? 'query' : 'header' }
+  }
+  warnings.add(`认证 ${raw.type} 未迁移，请手动配置`)
+  return auth
+}
+
+function postmanUrl(raw: unknown): { url: string; query: Pair[] } {
+  if (typeof raw === 'string') return { url: raw, query: [] }
+  if (!raw || typeof raw !== 'object') return { url: '', query: [] }
+  const value = raw as { raw?: unknown; protocol?: unknown; host?: unknown; path?: unknown; query?: unknown }
+  const host = Array.isArray(value.host) ? value.host.join('.') : text(value.host)
+  const path = Array.isArray(value.path) ? value.path.join('/') : text(value.path)
+  const rawUrl = typeof value.raw === 'string' ? value.raw : `${value.protocol ? `${value.protocol}://` : ''}${host}${path ? `/${path}` : ''}`
+  const query = Array.isArray(value.query) ? value.query.flatMap(item => {
+    if (!item || typeof item !== 'object') return []
+    const pair = item as { key?: unknown; value?: unknown; disabled?: unknown; description?: unknown }
+    return typeof pair.key === 'string' && pair.key ? [{ ...field(pair.key, postmanValue(pair.value), { description: text(pair.description) }), enabled: pair.disabled !== true }] : []
+  }) : []
+  return { url: rawUrl, query }
+}
+
+function postmanEvents(items: unknown, listen: string): string {
+  if (!Array.isArray(items)) return ''
+  return items.filter(item => item?.listen === listen && Array.isArray(item.script?.exec)).map(item => item.script.exec.join('\n')).join('\n\n')
+}
+
+export function importPostmanCollection(input: string): ImportResult {
+  const document = JSON.parse(input) as any
+  const schema = String(document?.info?.schema ?? '')
+  if (!schema.includes('/collection/v2.0') && !schema.includes('/collection/v2.1')) throw new Error('仅支持 Postman Collection 2.0 / 2.1 JSON')
+  if (!Array.isArray(document.item)) throw new Error('Postman Collection 缺少 item')
+  const warnings = new Set<string>()
+  const requests: ApiRequest[] = []
+  const inheritedPre = postmanEvents(document.event, 'prerequest')
+  const inheritedPost = postmanEvents(document.event, 'test')
+  const walk = (items: unknown[], parents: string[]) => {
+    for (const item of items) {
+      if (!item || typeof item !== 'object') continue
+      const entry = item as any
+      if (Array.isArray(entry.item)) { walk(entry.item, [...parents, String(entry.name || '未命名集合')]); continue }
+      if (!entry.request || typeof entry.request !== 'object') { warnings.add(`条目 ${entry.name || '未命名'} 没有可导入的请求`); continue }
+      const raw = entry.request
+      const request = newRequest(parents.join(' / ') || String(document.info?.name || 'Postman 导入'))
+      request.name = String(entry.name || raw.name || '未命名请求')
+      request.description = typeof raw.description === 'string' ? raw.description : text(raw.description)
+      request.method = String(raw.method || 'GET').toUpperCase()
+      const url = postmanUrl(raw.url)
+      request.url = url.url
+      request.query = url.query
+      request.headers = postmanHeaders(raw.header)
+      request.auth = postmanAuth(raw.auth, warnings)
+      if (raw.body && typeof raw.body === 'object') {
+        if (raw.body.mode === 'raw') {
+          request.body = typeof raw.body.raw === 'string' ? raw.body.raw : text(raw.body.raw)
+          request.bodyKind = raw.body.options?.raw?.language === 'json' || request.headers.some(header => header.key.toLowerCase() === 'content-type' && header.value.includes('json')) ? 'json' : 'text'
+        } else if (raw.body.mode === 'urlencoded' || raw.body.mode === 'formdata') {
+          request.bodyKind = raw.body.mode === 'formdata' ? 'multipart' : 'form'
+          request.form = Array.isArray(raw.body[raw.body.mode]) ? raw.body[raw.body.mode].flatMap((item: any) => {
+            if (!item || typeof item.key !== 'string' || !item.key) return []
+            const isFile = raw.body.mode === 'formdata' && item.type === 'file'
+            return [{ key: item.key, value: isFile ? postmanValue(item.src) : postmanValue(item.value), enabled: item.disabled !== true, file: isFile }]
+          }) : []
+        } else if (raw.body.mode === 'file') {
+          warnings.add(`${request.name}：文件正文未迁移，请重新选择文件`)
+        } else if (raw.body.mode) warnings.add(`${request.name}：正文模式 ${raw.body.mode} 未迁移`)
+      }
+      request.preScript = [inheritedPre, postmanEvents(entry.event ?? raw.event, 'prerequest')].filter(Boolean).join('\n\n')
+      request.postScript = [inheritedPost, postmanEvents(entry.event ?? raw.event, 'test')].filter(Boolean).join('\n\n')
+      request.scriptsEnabled = false
+      if (request.preScript || request.postScript) warnings.add(`${request.name}：脚本已导入但默认关闭，请检查同步 SDK 兼容性`)
+      requests.push(request)
+    }
+  }
+  walk(document.item, [])
+  const globals = Array.isArray(document.variable) ? document.variable.flatMap((item: any) => typeof item?.key === 'string' && item.key ? [{ key: item.key, value: postmanValue(item.value ?? item.initial), enabled: item.disabled !== true, secret: item.type === 'secret' }] : []) : []
+  if (document.auth) warnings.add('Collection 级认证不会自动继承到请求，请检查每个请求的认证配置')
+  if (!requests.length) throw new Error('没有找到可导入的 Postman 请求')
+  return { requests, warnings: [...warnings], globals }
+}
+
 type Node = Record<string, any>
 export function importOpenApi(input: string): ImportResult {
   const document = parse(input, { maxAliasCount: 50 }) as Node
@@ -150,10 +255,12 @@ export function importOpenApi(input: string): ImportResult {
       for (const param of [...(item.parameters || []), ...(operation.parameters || [])]) { const value = resolve(param); merged.set(`${value.in}:${value.name}`, value) }
       for (const param of merged.values()) {
         if (!param.name) continue
-        const value = text(param.example ?? example(param.schema || {}))
-        if (param.style || param.explode !== undefined || resolve(param.schema).type === 'object' || resolve(param.schema).type === 'array') warnings.add(`${request.name}：参数 ${param.name} 的复杂序列化需手动核对`)
-        if (param.in === 'query') request.query.push(field(param.name, value))
-        else if (param.in === 'header') request.headers.push(field(param.name, value))
+        const schema = resolve(param.schema || {})
+        const value = text(param.example ?? schema.example ?? schema.default ?? example(schema))
+        const metadata = { name: text(param['x-name'] ?? schema.title), defaultValue: schema.default === undefined ? '' : text(schema.default), description: text(param.description) }
+        if (param.style || param.explode !== undefined || schema.type === 'object' || schema.type === 'array') warnings.add(`${request.name}：参数 ${param.name} 的复杂序列化需手动核对`)
+        if (param.in === 'query') request.query.push(field(param.name, value, metadata))
+        else if (param.in === 'header') request.headers.push(field(param.name, value, metadata))
         else if (param.in === 'path') warnings.add(`路径参数 ${param.name} 已转换为环境变量，请填写`)
         else warnings.add(`未迁移 ${param.in} 参数 ${param.name}`)
       }
@@ -199,7 +306,7 @@ export function parseBackup(input: string): Workspace {
   if (data?.version !== 1 || !Array.isArray(data.requests) || !Array.isArray(data.folders) || !Array.isArray(data.environments) || !Array.isArray(data.globals) || typeof data.activeEnvironment !== 'string') throw new Error('不是有效的 SmartAPI v1 备份')
   if (data.scriptLibrary === undefined) data.scriptLibrary = []
   validateScriptLibrary(data.scriptLibrary)
-  const validPairs = (items: any): boolean => Array.isArray(items) && items.every(item => item && typeof item.key === 'string' && typeof item.value === 'string' && typeof item.enabled === 'boolean' && (item.secret === undefined || typeof item.secret === 'boolean') && (item.file === undefined || typeof item.file === 'boolean'))
+  const validPairs = (items: any): boolean => Array.isArray(items) && items.every(item => item && typeof item.key === 'string' && typeof item.value === 'string' && typeof item.enabled === 'boolean' && (item.name === undefined || typeof item.name === 'string') && (item.defaultValue === undefined || typeof item.defaultValue === 'string') && (item.description === undefined || typeof item.description === 'string') && (item.secret === undefined || typeof item.secret === 'boolean') && (item.file === undefined || typeof item.file === 'boolean'))
   const ids = new Set<string>()
   for (const request of data.requests) {
     if (request?.parentRequestId !== undefined && typeof request.parentRequestId !== 'string') throw new Error('用例所属接口字段无效')
@@ -209,7 +316,7 @@ export function parseBackup(input: string): Workspace {
     if ((request.preScript !== undefined && typeof request.preScript !== 'string') || (request.postScript !== undefined && typeof request.postScript !== 'string') || (request.scriptsEnabled !== undefined && typeof request.scriptsEnabled !== 'boolean')) throw new Error('备份中的脚本配置无效')
     for (const steps of [request.preScripts, request.postScripts]) {
       if (steps === undefined) continue
-      if (!Array.isArray(steps) || steps.length > 20 || steps.some(step => !step || !['id', 'name', 'source'].every(key => typeof step[key] === 'string') || typeof step.enabled !== 'boolean' || !['javascript', 'shell'].includes(step.kind)) || new Set(steps.map(step => step.id)).size !== steps.length) throw new Error('备份中的脚本列表无效')
+      if (!Array.isArray(steps) || steps.length > 20 || !steps.every(validStep) || new Set(steps.map(step => step.id)).size !== steps.length) throw new Error('备份中的脚本列表无效')
     }
     request.scriptsEnabled = false
     if (![request.query, request.headers, request.form].every(validPairs) || !['none', 'json', 'text', 'form', 'multipart'].includes(request.bodyKind) || !Number.isInteger(request.timeout) || request.timeout < 1 || request.timeout > 300 || typeof request.redirects !== 'boolean') throw new Error('备份中请求配置无效')

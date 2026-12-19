@@ -1,9 +1,13 @@
 <script setup lang="ts">
 import { computed, ref, watch } from 'vue'
-import { NButton, NCheckbox, NInput, NRadioButton, NRadioGroup, NSplit, NSwitch } from 'naive-ui'
+import { NButton, NCheckbox, NDropdown, NInput, NRadioButton, NRadioGroup, NSplit, NSwitch } from 'naive-ui'
 import { ArrowDown, ArrowUp, Library, Plus, Trash2, WandSparkles } from 'lucide-vue-next'
-import type { ApiRequest, LibraryScript, ScriptStep } from '../types'
-import { appendScript, formatScript, scriptSteps, setScriptSteps, type ScriptPhase } from '../scriptSteps'
+import type { ActionKind, ApiRequest, LibraryScript, ScriptStep, Workspace } from '../types'
+import { actionNames, appendScript, formatScript, scriptSteps, setScriptSteps, type ScriptPhase } from '../scriptSteps'
+import ActionEditor from './ActionEditor.vue'
+
+defineProps<{ workspace: Workspace }>()
+const options = [{ key: 'javascript', label: 'JavaScript 脚本' }, ...Object.entries(actionNames).map(([key, label]) => ({ key, label }))]
 
 const emit = defineEmits<{ copy: [string]; choose: [ScriptPhase]; collect: [ScriptStep] }>()
 const request = defineModel<ApiRequest>({ required: true })
@@ -24,7 +28,7 @@ watch(() => [request.value.id, phase.value, selected.value?.id], () => { error.v
 function update(step: ScriptStep, changes: Partial<ScriptStep>) {
   setScriptSteps(request.value, phase.value, steps.value.map(item => item.id === step.id ? { ...item, ...changes } : item))
 }
-function add(template?: LibraryScript) {
+function add(template?: LibraryScript | ActionKind) {
   selectedId.value = appendScript(request.value, phase.value, template).id
 }
 defineExpose({ add })
@@ -56,27 +60,30 @@ async function formatSelected() {
   <div class="script-editor">
     <div class="script-toolbar">
       <NRadioGroup v-model:value="phase" size="small" aria-label="脚本阶段"><NRadioButton value="preScripts">前置执行</NRadioButton><NRadioButton value="postScripts">后置执行</NRadioButton></NRadioGroup>
-      <label><NSwitch v-model:value="request.scriptsEnabled" size="small" aria-label="发送时执行 JavaScript"/> 发送时执行</label>
+      <label><NSwitch v-model:value="request.scriptsEnabled" size="small" aria-label="发送时执行前后置操作"/> 发送时执行</label>
       <span class="flex-spacer"/>
       <NButton size="small" :disabled="steps.length >= 20" @click="emit('choose', phase)"><template #icon><Library :size="14"/></template>从脚本库选择</NButton>
-      <NButton size="small" :disabled="steps.length >= 20" @click="add()"><template #icon><Plus :size="14"/></template>新增脚本</NButton>
+      <NDropdown trigger="click" :options="options" :disabled="steps.length >= 20" @select="key => add(key === 'javascript' ? undefined : key)">
+        <NButton size="small" :disabled="steps.length >= 20"><template #icon><Plus :size="14"/></template>新增操作</NButton>
+      </NDropdown>
     </div>
     <NSplit class="script-workspace" v-model:size="listSize" min="190px" :max="0.55" :resize-trigger-size="6">
       <template #resize-trigger><div class="pane-divider vertical" role="separator" aria-label="调整脚本列表宽度" aria-orientation="vertical" tabindex="0" title="拖动调整宽度，双击恢复默认；方向键微调" @dblclick="listSize = '230px'" @keydown.left.prevent="resizeList($event, -10)" @keydown.right.prevent="resizeList($event, 10)"/></template>
       <template #1>
       <div class="script-step-list" aria-label="脚本执行顺序">
         <div v-for="(step, index) in steps" :key="step.id" class="script-step" :class="{ active: selected?.id === step.id }">
-          <NCheckbox :checked="step.enabled" :disabled="step.kind !== 'javascript'" :aria-label="`启用脚本 ${index + 1}`" @update:checked="value => update(step, { enabled: value })"/>
+          <NCheckbox :checked="step.enabled" :disabled="step.kind === 'shell'" :aria-label="`启用操作 ${index + 1}`" @update:checked="value => update(step, { enabled: value })"/>
           <button class="script-step-title" :title="step.name" :aria-pressed="selected?.id === step.id" @click="selectedId = step.id"><small>{{ index + 1 }}</small><span>{{ step.name || '未命名脚本' }}</span></button>
           <button class="icon-button" title="上移脚本" :disabled="index === 0" @click="move(index, -1)"><ArrowUp :size="12"/></button>
           <button class="icon-button" title="下移脚本" :disabled="index === steps.length - 1" @click="move(index, 1)"><ArrowDown :size="12"/></button>
           <button class="icon-button" title="删除脚本" @click="remove(step)"><Trash2 :size="12"/></button>
         </div>
-        <p v-if="!steps.length" class="hint">可新增脚本或从脚本库选择。</p>
+        <p v-if="!steps.length" class="hint">点击“新增操作”添加脚本、接口调用、轮询或等待。</p>
       </div>
       </template>
       <template #2>
-      <div v-if="selected" class="script-source">
+      <ActionEditor v-if="selected?.action" :key="selected.id" :step="selected" :workspace="workspace" :owner="request.id"/>
+      <div v-else-if="selected" class="script-source">
         <div class="script-source-toolbar">
           <NInput :value="selected.name" size="small" placeholder="脚本名称" :maxlength="80" :input-props="{ 'aria-label': '脚本名称' }" @update:value="value => selected && update(selected, { name: value })"/>
           <NButton v-if="!selected.source" size="small" text @click="update(selected, { source: samples[phase] })">插入示例</NButton>
@@ -90,6 +97,6 @@ async function formatSelected() {
       </div>
       </template>
     </NSplit>
-    <p class="hint">按列表顺序执行勾选项，共享 api.variables；每阶段最多 20 项，每项 1 秒 / 16 MiB。失败后停止该阶段，前置失败不发送请求。格式化不执行脚本。</p>
+    <p class="hint">按顺序执行勾选项，共享 api.variables。每阶段最多 20 项，单个脚本上限 1 秒 / 16 MiB。失败时停止，前置失败不发送主请求。</p>
   </div>
 </template>

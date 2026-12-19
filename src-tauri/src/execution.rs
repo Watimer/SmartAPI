@@ -1,6 +1,7 @@
 use crate::{
+    actions::{self, Flow, Progress},
     http,
-    model::{ApiRequest, ResponseData, ScriptStep, Workspace},
+    model::{ApiRequest, ResponseData, ScriptReport, ScriptStep, Workspace},
     scripts,
 };
 use std::path::Path;
@@ -20,7 +21,15 @@ pub async fn run_phase(
     }
     let phase = phase.to_owned();
     tokio::task::spawn_blocking(move || {
-        let mut output = scripts::run_with_secrets(&step.source, &phase, request, variables, response, cancel, &secret_keys);
+        let mut output = scripts::run_with_secrets(
+            &step.source,
+            &phase,
+            request,
+            variables,
+            response,
+            cancel,
+            &secret_keys,
+        );
         output.report.name = Some(step.name);
         output
     })
@@ -52,6 +61,7 @@ fn selected_steps(request: &ApiRequest, pre: bool) -> Result<Vec<ScriptStep>, St
             source: source.clone(),
             enabled: true,
             kind: kind.clone(),
+            action: None,
         }]
     });
     if steps.len() > 20 {
@@ -59,10 +69,12 @@ fn selected_steps(request: &ApiRequest, pre: bool) -> Result<Vec<ScriptStep>, St
     }
     let selected: Vec<_> = steps
         .into_iter()
-        .filter(|step| step.enabled && !step.source.trim().is_empty())
+        .filter(|step| {
+            step.enabled && (step.kind != "javascript" || !step.source.trim().is_empty())
+        })
         .collect();
     for step in &selected {
-        if step.kind != "javascript" {
+        if !matches!(step.kind.as_str(), "javascript" | "wait" | "call" | "poll") {
             return Err("仅支持 JavaScript 前后置脚本；请禁用或改写旧 Shell 脚本".into());
         }
         if step.source.len() > 64 * 1024 {
@@ -72,97 +84,155 @@ fn selected_steps(request: &ApiRequest, pre: bool) -> Result<Vec<ScriptStep>, St
     Ok(selected)
 }
 
+impl Flow<'_> {
+    async fn run_step(
+        &mut self,
+        phase: &str,
+        step: ScriptStep,
+        workspace: &Workspace,
+        request: &mut ApiRequest,
+        main: Option<&ResponseData>,
+    ) -> ScriptReport {
+        let mut report = ScriptReport {
+            phase: phase.into(),
+            name: Some(step.name.clone()),
+            ..Default::default()
+        };
+        if self.cancel.is_cancelled() {
+            report.error = Some("已取消执行".into());
+        } else if step.kind == "javascript" {
+            match run_phase(
+                phase,
+                step,
+                request.clone(),
+                self.variables.clone(),
+                self.latest.as_ref().or(main).cloned(),
+                self.cancel.clone(),
+                self.secrets.clone(),
+            )
+            .await
+            {
+                Ok(output) => {
+                    *request = output.request;
+                    self.variables = output.variables;
+                    self.writes.extend(output.writes);
+                    report = output.report;
+                }
+                Err(error) => report.error = Some(error),
+            }
+        } else if step.kind != "wait" && main.is_some_and(|data| !(200..300).contains(&data.status))
+        {
+            report.error = Some("主接口 HTTP 状态非 2xx，未调用子接口".into());
+        } else {
+            match self.action(phase, &step, workspace).await {
+                Ok(summary) => report.logs.push(summary),
+                Err(error) => report.error = Some(error),
+            }
+        }
+        report
+    }
+}
+
 pub async fn execute(
     request: ApiRequest,
     workspace: &Workspace,
     id: &str,
     cache: &Path,
-    client: &reqwest::Client,
+    clients: &[reqwest::Client; 2],
     cancel: CancellationToken,
+    progress: &(dyn Fn(Progress) + Sync),
 ) -> Result<ResponseData, String> {
-    let mut variables = http::variables(workspace);
     let mut secret_keys = std::collections::HashSet::new();
-    for pair in workspace.globals.iter().chain(workspace.environments.iter().filter(|environment| environment.id == workspace.active_environment).flat_map(|environment| environment.variables.iter().chain(environment.overrides.iter()))) {
+    for pair in workspace.globals.iter().chain(
+        workspace
+            .environments
+            .iter()
+            .filter(|environment| environment.id == workspace.active_environment)
+            .flat_map(|environment| {
+                environment
+                    .variables
+                    .iter()
+                    .chain(environment.overrides.iter())
+            }),
+    ) {
         if pair.enabled && !pair.key.is_empty() {
-            if (pair.secret && !pair.value.is_empty()) || crate::model::sensitive(&pair.key) { secret_keys.insert(pair.key.clone()); }
-            else { secret_keys.remove(&pair.key); }
+            if (pair.secret && !pair.value.is_empty()) || crate::model::sensitive(&pair.key) {
+                secret_keys.insert(pair.key.clone());
+            } else {
+                secret_keys.remove(&pair.key);
+            }
         }
     }
     let mut effective = request.clone();
     let mut reports = vec![];
     let pre_steps = selected_steps(&request, true)?;
     let post_steps = selected_steps(&request, false)?;
+    let mut flow = Flow {
+        clients,
+        progress,
+        cancel: cancel.clone(),
+        variables: http::variables(workspace),
+        secrets: secret_keys,
+        writes: Default::default(),
+        latest: None,
+    };
+    for step in pre_steps
+        .iter()
+        .chain(&post_steps)
+        .filter(|step| step.kind != "javascript")
+    {
+        actions::validate(step, &request, workspace)
+            .map_err(|error| format!("操作「{}」配置无效，主请求未发送：{error}", step.name))?;
+    }
     for step in pre_steps {
         let name = step.name.clone();
-        let output = run_phase("pre", step, effective, variables, None, cancel.clone(), secret_keys.clone()).await?;
-        if let Some(error) = output.report.error {
-            return Err(format!("前置脚本「{name}」失败，未发送 HTTP 请求：{error}"));
+        let report = flow
+            .run_step("pre", step, workspace, &mut effective, None)
+            .await;
+        if let Some(error) = report.error {
+            return Err(format!("前置操作「{name}」失败，未发送主请求：{error}"));
         }
-        if output
-            .report
-            .assertions
-            .iter()
-            .any(|assertion| !assertion.passed)
-        {
+        if report.assertions.iter().any(|assertion| !assertion.passed) {
             return Err(format!("前置脚本「{name}」断言失败，未发送 HTTP 请求"));
         }
-        effective = output.request;
-        variables = output.variables;
-        reports.push(output.report);
+        reports.push(report);
     }
-    let mut response =
-        http::execute(&effective, &variables, id, cache, client, cancel.clone()).await?;
+    flow.latest = None;
+    let mut response = http::execute(
+        &effective,
+        &flow.variables,
+        id,
+        cache,
+        &clients[usize::from(effective.redirects)],
+        cancel.clone(),
+    )
+    .await?;
     if !post_steps.is_empty() {
-        let before = variables.clone();
+        let before = flow.variables.clone();
         let mut completed = true;
         for step in post_steps {
-            let name = step.name.clone();
-            match run_phase(
-                "post",
-                step,
-                effective.clone(),
-                variables.clone(),
-                Some(response.clone()),
-                cancel.clone(),
-                secret_keys.clone(),
-            )
-            .await
-            {
-                Ok(output) => {
-                    completed = output.report.error.is_none()
-                        && output
-                            .report
-                            .assertions
-                            .iter()
-                            .all(|assertion| assertion.passed);
-                    effective = output.request;
-                    variables = output.variables;
-                    reports.push(output.report);
-                }
-                Err(error) => {
-                    completed = false;
-                    reports.push(crate::model::ScriptReport {
-                        phase: "post".into(),
-                        name: Some(name),
-                        logs: vec![],
-                        assertions: vec![],
-                        error: Some(format!("脚本执行器失败：{error}")),
-                    });
-                }
-            }
+            let report = flow
+                .run_step("post", step, workspace, &mut effective, Some(&response))
+                .await;
+            completed = report.error.is_none() && report.assertions.iter().all(|item| item.passed);
+            reports.push(report);
             if !completed {
                 break;
             }
         }
-        if completed {
-            response.script_variables = variables
+        if completed && !cancel.is_cancelled() {
+            response.script_variables = flow
+                .variables
                 .into_iter()
                 .filter(|(key, value)| before.get(key) != Some(value))
                 .map(|(key, value)| crate::model::Pair {
-                    secret: secret_keys.contains(&key) || crate::model::sensitive(&key),
+                    secret: flow.secrets.contains(&key) || crate::model::sensitive(&key),
                     key,
                     value,
                     enabled: true,
+                    name: String::new(),
+                    default_value: String::new(),
+                    description: String::new(),
                     file: false,
                 })
                 .collect();
@@ -183,6 +253,26 @@ mod tests {
         net::TcpListener,
     };
 
+    async fn execute(
+        request: ApiRequest,
+        workspace: &Workspace,
+        id: &str,
+        cache: &Path,
+        client: &reqwest::Client,
+        cancel: CancellationToken,
+    ) -> Result<ResponseData, String> {
+        super::execute(
+            request,
+            workspace,
+            id,
+            cache,
+            &[client.clone(), client.clone()],
+            cancel,
+            &|_| {},
+        )
+        .await
+    }
+
     fn request(url: String) -> ApiRequest {
         serde_json::from_value(serde_json::json!({"id":"test","name":"test","folder":"test","method":"GET","url":url,"description":"","query":[],"headers":[],"bodyKind":"none","body":"","form":[],"auth":{"kind":"none","token":"","username":"","password":"","key":"","value":"","location":"header"},"timeout":5,"redirects":false,"scriptsEnabled":true})).unwrap()
     }
@@ -197,6 +287,7 @@ mod tests {
             source: source.into(),
             enabled,
             kind: "javascript".into(),
+            action: None,
         }
     }
 
@@ -213,6 +304,8 @@ mod tests {
         request.scripts_enabled = false;
         assert!(selected_steps(&request, true).unwrap().is_empty());
     }
+
+    mod workflow;
 
     #[tokio::test]
     async fn multiple_scripts_run_in_order_and_post_failure_stops_chain() {

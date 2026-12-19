@@ -1,3 +1,4 @@
+mod actions;
 mod curl;
 mod execution;
 mod http;
@@ -5,7 +6,7 @@ mod model;
 mod scripts;
 mod store;
 
-use model::{ApiRequest, HistoryEntry, Project, ResponseData, Workspace};
+use model::{ApiRequest, Draft, HistoryEntry, Project, ResponseData, Workspace};
 use std::{
     collections::HashMap,
     sync::Mutex,
@@ -78,6 +79,29 @@ async fn save_workspace(
 }
 
 #[tauri::command]
+fn save_draft(
+    state: State<'_, AppState>,
+    project_id: String,
+    request: ApiRequest,
+) -> Result<(), String> {
+    state.store.save_draft(&project_id, &request)
+}
+
+#[tauri::command]
+fn load_drafts(state: State<'_, AppState>, project_id: String) -> Result<Vec<Draft>, String> {
+    state.store.drafts(&project_id)
+}
+
+#[tauri::command]
+fn delete_draft(
+    state: State<'_, AppState>,
+    project_id: String,
+    id: String,
+) -> Result<(), String> {
+    state.store.delete_draft(&project_id, &id)
+}
+
+#[tauri::command]
 async fn history(
     state: State<'_, AppState>,
     project_id: String,
@@ -102,6 +126,7 @@ async fn send_request(
     workspace: Workspace,
     project_id: String,
     id: String,
+    on_progress: tauri::ipc::Channel<actions::Progress>,
 ) -> Result<ResponseData, String> {
     uuid::Uuid::parse_str(&id).map_err(|_| "无效请求标识")?;
     let cancel = CancellationToken::new();
@@ -118,13 +143,15 @@ async fn send_request(
         }
         tasks.insert(id.clone(), cancel.clone());
     }
+    let cancel_state = cancel.clone();
     let response = execution::execute(
         request.clone(),
         &workspace,
         &id,
         &state.store.cache,
-        &state.clients[usize::from(request.redirects)],
+        &state.clients,
         cancel,
+        &|event| { let _ = on_progress.send(event); },
     )
     .await;
     let outcome = match response {
@@ -136,13 +163,11 @@ async fn send_request(
             summary.script_variables.clear();
             let entry = HistoryEntry {
                 id: id.clone(),
-                created: SystemTime::now()
-                    .duration_since(UNIX_EPOCH)
-                    .unwrap_or_default()
-                    .as_millis()
-                    .to_string(),
+                created: history_timestamp(),
                 request,
                 response: summary,
+                outcome: response_outcome(&response),
+                error: None,
             };
             match state.store.add_history(&project_id, &entry) {
                 Ok(()) => Ok(response),
@@ -154,7 +179,29 @@ async fn send_request(
                 }
             }
         }
-        Err(error) => Err(error),
+        Err(error) => {
+            let outcome = if cancel_state.is_cancelled() || error.contains("取消") {
+                "cancelled"
+            } else if error.contains("超时") {
+                "timeout"
+            } else {
+                "error"
+            };
+            let entry = HistoryEntry {
+                id: id.clone(),
+                created: history_timestamp(),
+                request,
+                response: failed_response(&id),
+                outcome: outcome.into(),
+                error: Some(error.clone()),
+            };
+            match state.store.add_history(&project_id, &entry) {
+                Ok(()) => Err(error),
+                Err(history_error) => Err(format!(
+                    "{error}（历史保存失败：{history_error}）"
+                )),
+            }
+        }
     };
     state
         .tasks
@@ -162,6 +209,44 @@ async fn send_request(
         .map_err(|error| error.to_string())?
         .remove(&id);
     outcome
+}
+
+fn history_timestamp() -> String {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis()
+        .to_string()
+}
+
+fn response_outcome(response: &ResponseData) -> String {
+    if response
+        .scripts
+        .iter()
+        .any(|report| report.error.is_some() || report.assertions.iter().any(|item| !item.passed))
+    {
+        "script_error".into()
+    } else if response.status >= 400 {
+        "http_error".into()
+    } else {
+        "success".into()
+    }
+}
+
+fn failed_response(id: &str) -> ResponseData {
+    ResponseData {
+        actual_request: None,
+        id: id.into(),
+        status: 0,
+        elapsed: 0,
+        size: 0,
+        headers: vec![],
+        preview: String::new(),
+        truncated: false,
+        binary: false,
+        scripts: vec![],
+        script_variables: vec![],
+    }
 }
 
 #[tauri::command]
@@ -238,6 +323,16 @@ async fn export_workspace(workspace: Workspace, destination: String) -> Result<(
         .map_err(|error| error.to_string())
 }
 
+#[tauri::command]
+async fn export_documentation(source: String, destination: String) -> Result<(), String> {
+    if source.len() > 20 * 1024 * 1024 {
+        return Err("文档超过 20 MiB 上限".into());
+    }
+    tokio::fs::write(destination, source)
+        .await
+        .map_err(|error| error.to_string())
+}
+
 fn main() {
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
@@ -268,6 +363,9 @@ fn main() {
             edit_project,
             delete_project,
             save_workspace,
+            save_draft,
+            load_drafts,
+            delete_draft,
             history,
             delete_history,
             send_request,
@@ -277,7 +375,8 @@ fn main() {
             read_response,
             download_response,
             read_import,
-            export_workspace
+            export_workspace,
+            export_documentation
         ])
         .run(tauri::generate_context!())
         .expect("无法启动 SmartAPI");

@@ -6,6 +6,12 @@ pub struct Pair {
     pub key: String,
     pub value: String,
     pub enabled: bool,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub name: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub default_value: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub description: String,
     #[serde(default)]
     pub secret: bool,
     #[serde(default)]
@@ -32,6 +38,41 @@ pub struct ScriptStep {
     pub enabled: bool,
     #[serde(default = "javascript")]
     pub kind: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub action: Option<Action>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Action {
+    pub target_id: String,
+    pub delay_ms: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub poll: Option<Poll>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Poll {
+    pub interval_ms: u64,
+    pub timeout: u64,
+    pub total_timeout: u64,
+    pub retries: u64,
+    pub match_task: bool,
+    pub task_variable: String,
+    pub task_path: String,
+    pub mode: String,
+    pub success: Condition,
+    pub failure: Condition,
+    pub pending: Condition,
+    pub message_path: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Condition {
+    pub path: String,
+    pub operator: String,
+    pub value: String,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -156,7 +197,7 @@ pub struct ActualRequest {
     pub redirects: bool,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct ScriptReport {
     pub phase: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -178,6 +219,21 @@ pub struct HistoryEntry {
     pub created: String,
     pub request: ApiRequest,
     pub response: ResponseData,
+    #[serde(default = "history_success")]
+    pub outcome: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+fn history_success() -> String {
+    "success".into()
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Draft {
+    pub id: String,
+    pub request: ApiRequest,
 }
 
 pub fn sensitive(key: &str) -> bool {
@@ -255,6 +311,29 @@ pub fn visit_secrets(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn pair_metadata_round_trips_and_legacy_pairs_default_empty() {
+        let pair: Pair = serde_json::from_value(serde_json::json!({
+            "key": "page",
+            "value": "1",
+            "enabled": true,
+            "name": "页码",
+            "defaultValue": "1",
+            "description": "从第一页开始"
+        }))
+        .unwrap();
+        assert_eq!(pair.name, "页码");
+        assert_eq!(pair.default_value, "1");
+        assert_eq!(pair.description, "从第一页开始");
+        let legacy: Pair = serde_json::from_value(serde_json::json!({
+            "key": "q",
+            "value": "",
+            "enabled": true
+        }))
+        .unwrap();
+        assert!(legacy.name.is_empty() && legacy.default_value.is_empty() && legacy.description.is_empty());
+    }
+
     #[test]
     fn export_redacts_credentials_and_preserves_normal_fields() {
         let mut data = serde_json::json!({"headers":[{"key":"Authorization","value":"Bearer secret"},{"key":"Accept","value":"application/json"}],"auth":{"kind":"basic","token":"","password":"secret","username":"user","value":""}});

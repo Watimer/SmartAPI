@@ -4,6 +4,20 @@ import { emptyWorkspace, newRequest } from './types'
 import { parseBackup } from './importers'
 
 describe('script lists', () => {
+  it('round trips action configurations while disabling imported workflows', () => {
+    const request = newRequest(), query = newRequest()
+    request.scriptsEnabled = true
+    appendScript(request, 'preScripts', 'wait')
+    appendScript(request, 'postScripts', 'call').action!.targetId = query.id
+    const poll = appendScript(request, 'postScripts', 'poll')
+    poll.action!.targetId = query.id
+    const backup = () => JSON.stringify({ ...emptyWorkspace(), requests: [request, query] })
+    expect(parseBackup(backup()).requests[0]).toEqual({ ...request, scriptsEnabled: false })
+    poll.action!.poll!.intervalMs = -1
+    expect(() => parseBackup(backup())).toThrow('脚本列表')
+    delete poll.action
+    expect(() => parseBackup(backup())).toThrow('脚本列表')
+  })
   it('presents legacy scripts without editing and does not revive deleted scripts', () => {
     const request = newRequest()
     request.preScript = 'console.log(1)'

@@ -1,10 +1,11 @@
-use crate::model::{visit_secrets, HistoryEntry, Project, Workspace};
+use crate::model::{visit_secrets, ApiRequest, Draft, HistoryEntry, Project, Workspace};
 use rusqlite::{params, Connection};
 use serde::{de::DeserializeOwned, Serialize};
 use std::{
     collections::HashMap,
     path::{Path, PathBuf},
     sync::Mutex,
+    time::{SystemTime, UNIX_EPOCH},
 };
 
 pub struct Store {
@@ -38,7 +39,7 @@ impl Store {
         }
         let mut db =
             Connection::open(root.join("apitool.sqlite")).map_err(|error| error.to_string())?;
-        db.execute_batch("PRAGMA journal_mode=WAL; CREATE TABLE IF NOT EXISTS workspace (id INTEGER PRIMARY KEY CHECK(id=1), data TEXT NOT NULL); CREATE TABLE IF NOT EXISTS history (id TEXT PRIMARY KEY, created INTEGER NOT NULL, data TEXT NOT NULL, size INTEGER NOT NULL);") .map_err(|error| error.to_string())?;
+        db.execute_batch("PRAGMA journal_mode=WAL; CREATE TABLE IF NOT EXISTS workspace (id INTEGER PRIMARY KEY CHECK(id=1), data TEXT NOT NULL); CREATE TABLE IF NOT EXISTS history (id TEXT PRIMARY KEY, created INTEGER NOT NULL, data TEXT NOT NULL, size INTEGER NOT NULL); CREATE TABLE IF NOT EXISTS drafts (project_id TEXT NOT NULL, id TEXT NOT NULL, data TEXT NOT NULL, updated INTEGER NOT NULL, PRIMARY KEY(project_id, id));") .map_err(|error| error.to_string())?;
         let version: u32 = db
             .query_row("PRAGMA user_version", [], |row| row.get(0))
             .map_err(|error| error.to_string())?;
@@ -146,6 +147,9 @@ impl Store {
         transaction
             .execute("DELETE FROM history WHERE project_id=?1", [project_id])
             .map_err(|error| error.to_string())?;
+        transaction
+            .execute("DELETE FROM drafts WHERE project_id=?1", [project_id])
+            .map_err(|error| error.to_string())?;
         transaction.commit().map_err(|error| error.to_string())?;
         for id in ids {
             if uuid::Uuid::parse_str(&id).is_ok() {
@@ -191,6 +195,62 @@ impl Store {
         if changed != 1 {
             return Err("项目不存在".into());
         }
+        Ok(())
+    }
+
+    pub fn save_draft(&self, project_id: &str, request: &ApiRequest) -> Result<(), String> {
+        uuid::Uuid::parse_str(&request.id).map_err(|_| "无效草稿标识")?;
+        let db = self.db.lock().map_err(|error| error.to_string())?;
+        let exists: bool = db
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM projects WHERE id=?1)",
+                [project_id],
+                |row| row.get(0),
+            )
+            .map_err(|error| error.to_string())?;
+        if !exists {
+            return Err("项目不存在".into());
+        }
+        let updated = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_millis() as u64;
+        db.execute(
+            "INSERT INTO drafts(project_id,id,data,updated) VALUES(?1,?2,?3,?4) ON CONFLICT(project_id,id) DO UPDATE SET data=excluded.data,updated=excluded.updated",
+            params![project_id, request.id, encode(request)?, updated],
+        )
+        .map_err(|error| error.to_string())?;
+        Ok(())
+    }
+
+    pub fn drafts(&self, project_id: &str) -> Result<Vec<Draft>, String> {
+        let db = self.db.lock().map_err(|error| error.to_string())?;
+        let mut stmt = db
+            .prepare("SELECT id,data FROM drafts WHERE project_id=?1 ORDER BY updated ASC")
+            .map_err(|error| error.to_string())?;
+        let rows = stmt
+            .query_map([project_id], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+            })
+            .map_err(|error| error.to_string())?;
+        rows.map(|row| {
+            let (id, data) = row.map_err(|error| error.to_string())?;
+            Ok(Draft {
+                id,
+                request: decode(&data)?,
+            })
+        })
+        .collect()
+    }
+
+    pub fn delete_draft(&self, project_id: &str, id: &str) -> Result<(), String> {
+        uuid::Uuid::parse_str(id).map_err(|_| "无效草稿标识")?;
+        let db = self.db.lock().map_err(|error| error.to_string())?;
+        db.execute(
+            "DELETE FROM drafts WHERE project_id=?1 AND id=?2",
+            params![project_id, id],
+        )
+        .map_err(|error| error.to_string())?;
         Ok(())
     }
 
@@ -454,6 +514,23 @@ mod tests {
         assert!(store.cache.join(id).exists());
         store.delete_history("default", None).unwrap();
         assert_eq!(std::fs::read_dir(&store.cache).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn drafts_are_isolated_and_survive_reopen() {
+        let root = tempfile::tempdir().unwrap();
+        let store = Store::open(root.path()).unwrap();
+        let request: ApiRequest = serde_json::from_value(serde_json::json!({
+            "id":"11111111-1111-4111-8111-111111111111","name":"草稿","folder":"default-folder","method":"POST","url":"http://localhost","description":"","query":[],"headers":[],"bodyKind":"json","body":"{\"draft\":true}","form":[],"auth":{"kind":"none","token":"","username":"","password":"","key":"","value":"","location":"header"},"timeout":30,"redirects":true
+        })).unwrap();
+        store.save_draft("default", &request).unwrap();
+        assert_eq!(store.drafts("default").unwrap()[0].request.body, "{\"draft\":true}");
+        assert!(store.drafts("missing").unwrap().is_empty());
+        drop(store);
+        let reopened = Store::open(root.path()).unwrap();
+        assert_eq!(reopened.drafts("default").unwrap()[0].id, request.id);
+        reopened.delete_draft("default", &request.id).unwrap();
+        assert!(reopened.drafts("default").unwrap().is_empty());
     }
     #[test]
     fn project_deletion_preserves_other_projects_and_rejects_last_project() {

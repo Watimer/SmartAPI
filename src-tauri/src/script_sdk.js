@@ -3,6 +3,12 @@
   const stringify = JSON.stringify.bind(JSON);
   const variables = Object.assign(Object.create(null), input.variables);
   const logs = [], assertions = [];
+  const writes = new Set();
+  let decision;
+  const decide = (state, message = '') => {
+    if (decision) throw new Error('每轮只能设置一次轮询结果');
+    decision = { state, message: String(message).slice(0, 500) };
+  };
   const response = input.response;
   const text = () => {
     if (!response) throw new Error('前置脚本没有响应');
@@ -14,10 +20,15 @@
     logs.push(values.map(value => typeof value === 'string' ? value : stringify(value)).join(' ').slice(0, 2000));
   };
   const api = Object.freeze({
+    poll: input.poll ? Object.freeze({
+      success: message => decide('success', message),
+      fail: message => decide('fail', message),
+      retry: message => decide('retry', message),
+    }) : undefined,
     request: input.request,
     variables: Object.freeze({
       get: key => variables[String(key)],
-      set: (key, value) => { variables[String(key)] = String(value); },
+      set: (key, value) => { variables[String(key)] = String(value); writes.add(String(key)); },
       unset: key => { delete variables[String(key)]; },
     }),
     response: response ? Object.freeze({
@@ -66,6 +77,6 @@
   });
   Object.defineProperty(globalThis, 'pm', { value: pm });
   Object.defineProperty(globalThis, 'console', { value: Object.freeze({ log, info: log, warn: log, error: log }) });
-  Object.defineProperty(globalThis, '__result', { value: () => stringify({ request: input.request, variables, logs, assertions }) });
+  Object.defineProperty(globalThis, '__result', { value: () => stringify({ request: input.request, variables, logs, assertions, writes: [...writes], decision }) });
   delete globalThis.__input;
 })();

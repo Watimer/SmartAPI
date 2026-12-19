@@ -1,12 +1,12 @@
 <script setup lang="ts">
 import { computed, nextTick, onMounted, onUnmounted, ref, watch } from 'vue'
-import { NButton, NConfigProvider, NDropdown, NInput, NInputNumber, NModal, NRadioButton, NRadioGroup, NSelect, NSplit, NSwitch, zhCN, dateZhCN } from 'naive-ui'
-import { theme } from './theme'
+import { darkTheme, NButton, NConfigProvider, NDropdown, NInput, NInputNumber, NModal, NRadioButton, NRadioGroup, NSelect, NSplit, NSwitch, zhCN, dateZhCN } from 'naive-ui'
+import { darkThemeOverrides, theme } from './theme'
 import appLogo from '../src-tauri/icons/128x128.png'
-import { invoke, isTauri } from '@tauri-apps/api/core'
+import { Channel, invoke, isTauri } from '@tauri-apps/api/core'
 import { getCurrentWindow } from '@tauri-apps/api/window'
 import { open, save } from '@tauri-apps/plugin-dialog'
-import { ArrowDownToLine, ArrowUpFromLine, ArrowUpRight, Check, ChevronDown, ChevronRight, CircleHelp, Code2, Copy, FileJson, Folder, FolderPlus, Globe2, History, Layers, Library, LoaderCircle, LockKeyhole, MoreHorizontal, Plus, Search, Send, Settings2, ShieldCheck, Square, Trash2, X } from 'lucide-vue-next'
+import { ArrowDownToLine, ArrowUpFromLine, ArrowUpRight, Check, ChevronDown, ChevronRight, CircleHelp, Code2, Copy, FileJson, FileText, Folder, FolderPlus, Globe2, History, Layers, Library, LoaderCircle, LockKeyhole, MoreHorizontal, PanelLeft, Plus, Search, Send, Settings2, ShieldCheck, Square, Trash2, X } from 'lucide-vue-next'
 import PairEditor from './components/PairEditor.vue'
 import PayloadEditor from './components/PayloadEditor.vue'
 import PayloadViewer from './components/PayloadViewer.vue'
@@ -16,13 +16,14 @@ import ScriptLibrary from './components/ScriptLibrary.vue'
 import type { ScriptPhase } from './scriptSteps'
 import SidebarResizer from './components/SidebarResizer.vue'
 import { caseLabel, requestGroups } from './requestTree'
-import { emptyWorkspace, newRequest, type ApiRequest, type HistoryEntry, type LibraryScript, type Project, type ResponseData, type Workspace } from './types'
-import { importCurl, importOpenApi, parseBackup, type ImportResult } from './importers'
+import { emptyWorkspace, newRequest, type ActionProgress, type ApiRequest, type Draft, type HistoryEntry, type LibraryScript, type Project, type ResponseData, type Workspace } from './types'
+import { importCurl, importOpenApi, importPostmanCollection, parseBackup, type ImportResult } from './importers'
 import { descendants, folderPath, folderRows, normalizeWorkspace } from './folders'
 import { executionSnapshot } from './executionSnapshot'
 import { rememberProject, startupProject, rememberRequest, startupRequest } from './projectPreference'
+import { generateDocumentation, type DocumentationFormat } from './documentation'
 
-interface Tab { responseCollapsed?: boolean; request: ApiRequest; response?: ResponseData; running?: string; error?: string; executionEnvironment?: string }
+interface Tab { responseCollapsed?: boolean; request: ApiRequest; response?: ResponseData; running?: string; error?: string; executionEnvironment?: string; progress?: ActionProgress[] }
 const desktop = isTauri()
 const workspace = ref<Workspace>(emptyWorkspace())
 const projects = ref<Project[]>([{ id: 'default', name: '默认项目' }]), projectId = ref('default'), switching = ref(false)
@@ -38,6 +39,11 @@ watch(activeId, async () => {
   await nextTick()
   tabStrip.value?.querySelector('.request-tab.active')?.scrollIntoView({ block: 'nearest', inline: 'nearest' })
 })
+watch(() => tabs.value.map(tab => JSON.stringify(tab.request)), () => {
+  if (!desktop || !ready.value || switching.value || fatal.value) return
+  clearTimeout(draftTimer)
+  draftTimer = setTimeout(() => { void persistDrafts() }, 700)
+}, { flush: 'post' })
 function scrollTabs(event: WheelEvent) {
   const strip = tabStrip.value
   if (!strip || strip.scrollWidth <= strip.clientWidth || Math.abs(event.deltaX) >= Math.abs(event.deltaY)) return
@@ -57,11 +63,17 @@ const generatingCurl = ref(false)
 const envLayer = ref<'variables' | 'overrides'>('variables')
 const folderDraft = ref({ id: '', name: '', parent: '' })
 const sidebarWidth = ref(260), expandedRequests = ref<string[]>([])
+const sidebarHidden = ref(false)
 const visibleFolders = computed(() => folderRows(workspace.value, search.value.trim() ? [] : collapsed.value))
 const importText = ref(''), importMode = ref('openapi'), importResult = ref<ImportResult>(), importError = ref('')
 const toast = ref('')
 const reload = () => window.location.reload()
 let toastTimer: ReturnType<typeof setTimeout> | undefined
+let draftTimer: ReturnType<typeof setTimeout> | undefined
+let removeAppearanceListener: (() => void) | undefined
+const systemDark = ref(false)
+const uiTheme = computed(() => systemDark.value ? darkTheme : null)
+const uiThemeOverrides = computed(() => systemDark.value ? darkThemeOverrides : theme)
 let removeCloseListener: (() => void) | undefined
 let askResolve: ((answer: string | null) => void) | undefined
 const question = ref<{ title: string; description: string; value: string; input: boolean; danger: boolean }>()
@@ -94,6 +106,12 @@ const dirty = (tab: Tab) => {
   return JSON.stringify(baseline) !== JSON.stringify(tab.request)
 }
 const byteSize = (size: number) => size < 1024 ? `${size} B` : size < 1048576 ? `${(size / 1024).toFixed(1)} KB` : `${(size / 1048576).toFixed(1)} MB`
+const historyOutcome = (entry: HistoryEntry) => {
+  if (entry.error) return entry.outcome === 'cancelled' ? '已取消' : entry.outcome === 'timeout' ? '已超时' : '未完成'
+  if (entry.outcome === 'http_error') return `HTTP ${entry.response.status}`
+  if (entry.outcome === 'script_error') return `HTTP ${entry.response.status} · 脚本失败`
+  return `HTTP ${entry.response.status}`
+}
 function notify(message: string) { toast.value = message; clearTimeout(toastTimer); toastTimer = setTimeout(() => toast.value = '', 4500) }
 function ask(title: string, description = '', value?: string, danger = false): Promise<string | null> {
   question.value = { title, description, value: value ?? '', input: value !== undefined, danger }
@@ -106,6 +124,32 @@ async function persist(next: Workspace) {
   saving.value = true
   try { if (desktop) await invoke('save_workspace', { projectId: projectId.value, workspace: clone(next) }); workspace.value = clone(next) }
   finally { saving.value = false }
+}
+async function persistDrafts() {
+  if (!desktop || !ready.value || fatal.value || switching.value) return
+  const saved = new Set(workspace.value.requests.map(request => request.id))
+  try {
+    for (const tab of tabs.value) {
+      if (tab.running) continue
+      if (dirty(tab)) await invoke('save_draft', { projectId: projectId.value, request: clone(tab.request) })
+      else if (saved.has(tab.request.id)) await invoke('delete_draft', { projectId: projectId.value, id: tab.request.id })
+    }
+  } catch (error) {
+    notify(`未保存草稿暂存失败：${String(error)}`)
+  }
+}
+async function restoreDrafts() {
+  const drafts = await invoke<Draft[]>('load_drafts', { projectId: projectId.value })
+  if (!drafts.length) return
+  const initial = tabs.value.length === 1 && !tabs.value[0]!.request.url && tabs.value[0]!.request.name === '未命名请求'
+  if (initial) tabs.value = []
+  for (const draft of drafts) {
+    const existing = tabs.value.find(tab => tab.request.id === draft.id)
+    if (existing) existing.request = clone(draft.request)
+    else tabs.value.push({ request: clone(draft.request) })
+  }
+  activeId.value = drafts.at(-1)!.id
+  notify(`已恢复 ${drafts.length} 个未保存草稿`)
 }
 function openLibrary(phase?: ScriptPhase, step?: LibraryScript) {
   libraryPhase.value = phase
@@ -125,6 +169,7 @@ function chooseScript(entry: LibraryScript) {
 async function switchProject(id: string) {
   if (id === projectId.value || switching.value || saving.value) return
   if (tabs.value.some(tab => tab.running)) return notify('请等待或取消当前项目正在执行的请求')
+  await persistDrafts()
   switching.value = true
   try {
     const loaded = desktop ? await invoke<Workspace | null>('load_workspace', { projectId: id }) : projectSessions.get(id)?.workspace
@@ -196,6 +241,7 @@ async function closeTab(tab: Tab) {
   if (tab.running) return notify('请先取消正在发送的请求')
   if (dirty(tab) && await ask('关闭未保存的请求？', '尚未保存的编辑将丢失。', undefined, true) === null) return
   tabs.value = tabs.value.filter(item => item !== tab)
+  if (desktop && ready.value) await invoke('delete_draft', { projectId: projectId.value, id: tab.request.id }).catch(error => notify(String(error)))
   if (activeId.value === tab.request.id) activeId.value = tabs.value.at(-1)?.request.id || ''
 }
 async function saveRequest() {
@@ -215,6 +261,7 @@ async function saveRequest() {
     if (!next.folders.includes(request.folder)) { next.folders.push(request.folder); next.folderNames![request.folder] = request.folder === 'default-folder' ? '默认集合' : request.folder }
     if (index < 0) next.requests.push(request); else next.requests[index] = request
     await persist(next)
+    if (desktop) await invoke('delete_draft', { projectId: projectId.value, id: request.id })
     tabs.value.forEach(tab => { if (tab.request.parentRequestId === request.id) tab.request.folder = request.folder })
     savedTab.request.folder = request.folder
     notify(desktop ? '请求已保存到本机' : '预览模式：仅保留在当前页面')
@@ -227,8 +274,23 @@ async function sendRequest() {
   if (!tab.request.url.trim()) return notify('请输入请求地址')
   const id = crypto.randomUUID(); tab.running = id; tab.responseCollapsed = false; tab.error = ''; tab.response = undefined
   tab.executionEnvironment = workspace.value.activeEnvironment
-  try { tab.response = await invoke<ResponseData>('send_request', { id, projectId: projectId.value, request: clone(tab.request), workspace: executionSnapshot(workspace.value) }); if (tab.response.scripts?.some(report => report.error || report.assertions.some(assertion => !assertion.passed))) responseTab.value = 'scripts'; if (tab.response.scriptVariables?.length) await applyScriptVariables(tab); await refreshHistory() }
-  catch (error) { tab.error = String(error) }
+  tab.progress = []
+  const onProgress = new Channel<ActionProgress>()
+  let sequence = 0
+  onProgress.onmessage = event => {
+    if (!tab.progress || (tab.running !== id && tab.response?.id !== id)) return
+    tab.progress.unshift({ ...event, sequence: ++sequence })
+    if (tab.progress.length > 100) tab.progress.pop()
+  }
+  try {
+    tab.response = await invoke<ResponseData>('send_request', {
+      id, projectId: projectId.value, request: clone(tab.request), workspace: executionSnapshot(workspace.value, tab.request), onProgress,
+    })
+    if (tab === current.value && (tab.progress.length || tab.response.scripts?.some(report => report.error || report.assertions.some(assertion => !assertion.passed)))) responseTab.value = 'scripts'
+    if (tab.response.scriptVariables?.length) await applyScriptVariables(tab)
+    await refreshHistory()
+  }
+  catch (error) { tab.error = String(error); await refreshHistory().catch(historyError => notify(String(historyError))) }
   finally { tab.running = undefined }
 }
 async function applyScriptVariables(tab = current.value) {
@@ -254,7 +316,7 @@ async function reuseHistory(entry: HistoryEntry) {
   const request = { ...clone(entry.request), id: crypto.randomUUID(), name: `${entry.request.name} · 历史` }
   if (!workspace.value.folders.includes(request.folder)) request.folder = workspace.value.folders.find(id => workspace.value.folderNames?.[id] === request.folder) ?? workspace.value.folders[0] ?? 'default-folder'
   const tab: Tab = { request, response: clone(entry.response) }
-  try { if (!entry.response.binary) tab.response!.preview = await invoke<string>('read_response', { projectId: projectId.value, id: entry.id }) }
+  try { if (!entry.error && !entry.response.binary && entry.response.size) tab.response!.preview = await invoke<string>('read_response', { projectId: projectId.value, id: entry.id }) }
   catch (error) { tab.error = String(error) }
   tabs.value.push(tab); activeId.value = request.id
 }
@@ -322,7 +384,7 @@ async function switchEnvironment(id: string) {
 function openImport() { modal.value = 'import'; importText.value = ''; importResult.value = undefined; importError.value = '' }
 function previewImport() {
   importError.value = ''; importResult.value = undefined
-  try { if (importText.value.length > 10 * 1024 * 1024) throw new Error('导入内容超过 10 MiB'); importResult.value = importMode.value === 'curl' ? importCurl(importText.value) : importOpenApi(importText.value) }
+  try { if (importText.value.length > 10 * 1024 * 1024) throw new Error('导入内容超过 10 MiB'); importResult.value = importMode.value === 'curl' ? importCurl(importText.value) : importMode.value === 'postman' ? importPostmanCollection(importText.value) : importOpenApi(importText.value) }
   catch (error) { importError.value = String(error) }
 }
 async function selectImportFile() {
@@ -341,6 +403,7 @@ async function applyImport() {
     if (!next.folders.includes(id)) { next.folders.push(id); next.folderNames![id] = name }
     request.folder = id
   }
+  if (importResult.value.globals?.length) next.globals.push(...clone(importResult.value.globals))
   next.requests.push(...imported)
   try { await persist(next); modal.value = ''; notify(`已导入 ${imported.length} 个请求`); openRequest(imported[0]!) } catch (error) { importError.value = String(error) }
 }
@@ -348,6 +411,18 @@ async function exportBackup() {
   if (!desktop) return notify('请在 Mac 客户端导出备份')
   if (await ask('导出工作区备份', '导出已保存的集合、环境和脚本库。已标记敏感值、认证密码及常见敏感参数会清空。脚本源码、URL、描述及请求体可能包含密钥，请先检查。未保存的标签编辑不会导出。') === null) return
   try { const destination = await save({ defaultPath: 'smartapi-backup.json', filters: [{ name: 'JSON', extensions: ['json'] }] }); if (destination) { await invoke('export_workspace', { workspace: clone(workspace.value), destination }); notify('备份已导出（敏感值已清空）') } } catch (error) { notify(String(error)) }
+}
+async function exportDocumentation(format: DocumentationFormat) {
+  if (!desktop) return notify('请在 Mac 客户端导出接口文档')
+  const projectName = projects.value.find(project => project.id === projectId.value)?.name ?? 'smartapi'
+  const extension = format === 'html' ? 'html' : 'md'
+  try {
+    const destination = await save({ defaultPath: `${projectName}-api-docs.${extension}`, filters: [{ name: format === 'html' ? 'HTML 文档' : 'Markdown 文档', extensions: [extension] }] })
+    if (!destination) return
+    const source = generateDocumentation(workspace.value, projectName, format)
+    await invoke('export_documentation', { source, destination })
+    notify(`${format === 'html' ? 'HTML' : 'Markdown'} 接口文档已导出`)
+  } catch (error) { notify(String(error)) }
 }
 async function restoreBackup() {
   if (!desktop) return notify('请在 Mac 客户端恢复备份')
@@ -395,6 +470,11 @@ function keydown(event: KeyboardEvent) {
 }
 onMounted(async () => {
   document.addEventListener('keydown', keydown)
+  const appearance = window.matchMedia('(prefers-color-scheme: dark)')
+  systemDark.value = appearance.matches
+  const updateAppearance = (event: MediaQueryListEvent) => { systemDark.value = event.matches }
+  appearance.addEventListener?.('change', updateAppearance)
+  removeAppearanceListener = () => appearance.removeEventListener?.('change', updateAppearance)
   try {
     if (desktop) {
       projects.value = await invoke<Project[]>('projects')
@@ -406,25 +486,27 @@ onMounted(async () => {
       tabs.value[0]!.request.redirects = workspace.value.defaultRedirects ?? true
       const remembered = startupRequest(projectId.value, workspace.value.requests)
       if (remembered) { tabs.value = [{ request: clone(remembered) }]; activeId.value = remembered.id }
+      await restoreDrafts()
       await refreshHistory()
       removeCloseListener = await getCurrentWindow().onCloseRequested(async event => {
         if (libraryDraft.value || tabs.value.some(tab => dirty(tab) || tab.running) || [...projectSessions.values()].some(session => session.tabs.length > 0)) {
           event.preventDefault()
-          if (await ask('退出 SmartAPI？', '未保存的编辑将丢失，正在进行的请求将被中断。', undefined, true) !== null) await getCurrentWindow().destroy()
+          if (await ask('退出 SmartAPI？', '未保存的编辑会先保存为本地草稿，正在进行的请求将被中断。', undefined, true) !== null) { await persistDrafts(); await getCurrentWindow().destroy() }
         }
       })
     }
     ready.value = true
   } catch (error) { fatal.value = String(error) }
 })
-onUnmounted(() => { document.removeEventListener('keydown', keydown); removeCloseListener?.(); clearTimeout(toastTimer) })
+onUnmounted(() => { document.removeEventListener('keydown', keydown); removeCloseListener?.(); removeAppearanceListener?.(); clearTimeout(toastTimer); clearTimeout(draftTimer) })
 </script>
 
 <template>
-  <NConfigProvider :theme-overrides="theme" :locale="zhCN" :date-locale="dateZhCN" inline-theme-disabled>
-  <div class="app-shell" :inert="switching" :style="{ '--sidebar-width': `${sidebarWidth}px` }">
+  <NConfigProvider :theme="uiTheme" :theme-overrides="uiThemeOverrides" :locale="zhCN" :date-locale="dateZhCN" inline-theme-disabled>
+  <div class="app-shell" :class="{ 'sidebar-hidden': sidebarHidden }" :inert="switching" :style="{ '--sidebar-width': `${sidebarWidth}px` }">
     <aside class="rail">
       <div class="brand-mark"><img :src="appLogo" alt="SmartAPI" width="30" height="30"/></div>
+      <button :aria-label="sidebarHidden ? '显示侧边栏' : '隐藏侧边栏'" :title="sidebarHidden ? '显示侧边栏' : '隐藏侧边栏'" @click="sidebarHidden = !sidebarHidden"><PanelLeft :size="20"/></button>
       <button :class="{ active: section === 'collection' }" title="接口集合" @click="section = 'collection'"><Layers :size="20"/></button>
       <button :class="{ active: section === 'history' }" title="请求历史" @click="section = 'history'"><History :size="20"/></button>
       <button title="环境管理" @click="openEnvironments"><Globe2 :size="20"/></button>
@@ -463,12 +545,12 @@ onUnmounted(() => { document.removeEventListener('keydown', keydown); removeClos
           <div v-if="!workspace.requests.length" class="library-empty"><img :src="appLogo" alt="SmartAPI" width="36" height="36"/><p>让每一次请求<br/>都有迹可循。</p><span>创建请求，或导入已有接口。</span></div>
         </template>
         <template v-else>
-          <div v-for="entry in historyEntries.filter(item => `${item.request.name} ${item.request.url}`.toLowerCase().includes(search.toLowerCase()))" :key="entry.id" class="history-item"><button @click="reuseHistory(entry)"><div><span class="method" :class="entry.request.method.toLowerCase()">{{ entry.request.method }}</span><strong>{{ entry.request.name }}</strong></div><small>{{ new Date(Number(entry.created)).toLocaleString() }} · {{ entry.response.status }}</small></button><button class="icon-button" title="删除记录" @click="clearHistory(entry.id)"><X :size="12"/></button></div>
+          <div v-for="entry in historyEntries.filter(item => `${item.request.name} ${item.request.url}`.toLowerCase().includes(search.toLowerCase()))" :key="entry.id" class="history-item"><button @click="reuseHistory(entry)"><div><span class="method" :class="entry.request.method.toLowerCase()">{{ entry.request.method }}</span><strong>{{ entry.request.name }}</strong></div><small>{{ new Date(Number(entry.created)).toLocaleString() }} · {{ historyOutcome(entry) }}<span v-if="entry.error"> · {{ entry.error }}</span></small></button><button class="icon-button" title="删除记录" @click="clearHistory(entry.id)"><X :size="12"/></button></div>
           <p v-if="!historyEntries.length" class="empty-note">发送请求后，历史将显示在这里。</p>
           <button v-if="historyMore" class="text-button" @click="refreshHistory(true).catch(error => notify(String(error)))">加载更多</button>
         </template>
       </div>
-      <button class="import-button" @click="openImport"><ArrowDownToLine :size="15"/> 导入接口 <span>OpenAPI / cURL</span></button>
+      <button class="import-button" @click="openImport"><ArrowDownToLine :size="15"/> 导入接口 <span>OpenAPI / Postman / cURL</span></button>
       <footer class="sidebar-footer"><span class="status-dot"></span> 数据仅保存在本机 <LockKeyhole :size="11"/></footer>
       <SidebarResizer @resize="sidebarWidth = $event"/>
     </aside>
@@ -487,7 +569,7 @@ onUnmounted(() => { document.removeEventListener('keydown', keydown); removeClos
           <div class="url-bar"><NSelect class="method-select" v-model:value="current.request.method" aria-label="HTTP 方法" :options="['GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'HEAD', 'OPTIONS', 'TRACE'].map(value => ({ label: value, value }))"/><input v-model="current.request.url" aria-label="请求 URL" placeholder="https://api.example.com/v1/users 或 {{baseUrl}}/users" spellcheck="false" @keydown.enter="sendRequest"/><NButton v-if="current.running" type="error" secondary @click="cancel"><template #icon><Square :size="13"/></template>取消</NButton><NButton v-else type="primary" :disabled="!ready || !!fatal" @click="sendRequest"><template #icon><Send :size="15"/></template>发送 <kbd>⌘↵</kbd></NButton></div>
           <nav class="editor-tabs" aria-label="请求配置"><button v-for="item in [{ id: 'params', label: 'Params', count: current.request.query.filter(item => item.enabled && item.key).length }, { id: 'headers', label: 'Headers', count: current.request.headers.filter(item => item.enabled && item.key).length }, { id: 'body', label: 'Body', count: 0 }, { id: 'auth', label: 'Auth', count: 0 }, { id: 'scripts', label: '脚本', count: 0 }, { id: 'settings', label: '设置', count: 0 }]" :key="item.id" :class="{ active: editorTab === item.id }" @click="editorTab = item.id">{{ item.label }}<span v-if="item.count" class="count">{{ item.count }}</span><span v-if="item.id === 'body' && current.request.bodyKind !== 'none'" class="tiny-dot"></span><span v-if="item.id === 'auth' && current.request.auth.kind !== 'none'" class="tiny-dot"></span><span v-if="item.id === 'scripts' && current.request.scriptsEnabled" class="tiny-dot"></span></button><button class="curl-action" title="生成当前请求的可执行 cURL 脚本" :disabled="generatingCurl" @click="generateCurl"><Code2 :size="15"/> cURL</button></nav>
           <div class="editor-content" :class="{ 'body-content': editorTab === 'body' }">
-            <ScriptEditor v-if="editorTab === 'scripts'" ref="scriptEditor" v-model="current.request" @copy="copyResponse" @choose="openLibrary" @collect="step => openLibrary(undefined, step)"/>
+            <ScriptEditor v-if="editorTab === 'scripts'" ref="scriptEditor" v-model="current.request" :workspace="workspace" @copy="copyResponse" @choose="openLibrary" @collect="step => openLibrary(undefined, step)"/>
             <template v-if="editorTab === 'params'"><div class="section-caption">Query Parameters <span v-pre>使用 {{变量名}} 引用环境变量</span></div><PairEditor v-model="current.request.query" secrets @error="notify"/></template>
             <template v-if="editorTab === 'headers'"><div class="section-caption">Request Headers <span>常见认证字段自动安全存储</span></div><PairEditor v-model="current.request.headers" secrets @error="notify"/></template>
             <template v-if="editorTab === 'body'">
@@ -511,6 +593,13 @@ onUnmounted(() => { document.removeEventListener('keydown', keydown); removeClos
         <section class="response-panel" :class="{ collapsed: responseCollapsed }">
           <header class="response-heading"><div><button class="response-toggle" :aria-expanded="!responseCollapsed" aria-controls="response-content" :title="responseCollapsed ? '展开响应' : '折叠响应'" @click="current.responseCollapsed = !responseCollapsed"><ChevronRight v-if="responseCollapsed" :size="15"/><ChevronDown v-else :size="15"/><strong>响应</strong></button><LoaderCircle v-if="current.running" :size="14" class="spin"/></div><nav v-if="current.response && !responseCollapsed" class="response-tabs"><button :class="{ active: responseTab === 'body' }" @click="responseTab = 'body'">Body</button><button :class="{ active: responseTab === 'cookies' }" @click="responseTab = 'cookies'">Cookie <span>{{ current.response.headers.filter(([name]) => name.toLowerCase() === 'set-cookie').length }}</span></button><button :class="{ active: responseTab === 'headers' }" @click="responseTab = 'headers'">Headers <span>{{ current.response.headers.length }}</span></button><button :class="{ active: responseTab === 'scripts' }" @click="responseTab = 'scripts'">控制台 <span>{{ 1 + (current.response.scripts?.reduce((count, report) => count + report.logs.length + report.assertions.length + (report.error ? 1 : 0), 0) ?? 0) }}</span></button><button :class="{ active: responseTab === 'actual' }" @click="responseTab = 'actual'">实际请求</button></nav><div v-if="current.response" class="response-metrics"><span class="response-status" :class="{ bad: current.response.status >= 400 }"><span class="status-dot"></span>{{ current.response.status }}</span><span>{{ current.response.elapsed }} ms</span><span>{{ byteSize(current.response.size) }}</span><button class="icon-button" title="另存原始响应" @click="downloadResponse"><ArrowDownToLine :size="15"/></button></div><span v-else class="muted small">{{ current.running ? '正在连接并接收响应…' : current.error ? '请求未完成' : '等待发送请求' }}</span></header>
           <div id="response-content" v-show="!responseCollapsed" class="response-content">
+          <div v-if="current.progress?.length && (!current.response || responseTab === 'scripts')" class="action-progress" :class="{ live: current.running && !current.response }">
+            <strong>{{ current.running ? '正在执行' : '操作记录' }} · 最近 100 条 · 报文预览可能含敏感信息</strong>
+            <details v-for="event in current.progress" :key="event.sequence">
+              <summary>{{ event.phase === 'pre' ? '前置' : '后置' }} · {{ event.name }} <span v-if="event.attempt"> · 第 {{ event.attempt }} 次</span> · {{ event.elapsed }} ms <span v-if="event.status"> · HTTP {{ event.status }}</span> · {{ event.message }}</summary>
+              <pre v-if="event.request">{{ event.request }}</pre><pre v-if="event.response">{{ event.response }}</pre>
+            </details>
+          </div>
           <div v-if="current.error" class="error-message" role="alert"><strong>请求未完成</strong><p>{{ current.error }}</p><small>取消或超时不代表服务端已停止处理；写操作请先核对服务端状态。</small></div>
           <template v-if="current.response">
             <ResponseDetails :key="current.response.id" :response="current.response" :tab="responseTab" @copy="copyResponse"/>
@@ -523,7 +612,7 @@ onUnmounted(() => { document.removeEventListener('keydown', keydown); removeClos
               <PayloadViewer v-else :key="current.response.id" :source="current.response.preview" :truncated="current.response.truncated" :active="!responseCollapsed" @copy="copyResponse"/>
             </template>
           </template>
-          <div v-else-if="!current.error" class="response-empty"><div class="empty-orbit"><ArrowUpRight :size="32"/></div><h3>{{ current.running ? '请求正在路上' : '准备好，发出第一个请求' }}</h3><p>{{ current.running ? '响应流式接收，完成后将在这里展示。' : '输入接口地址，点击发送，在这里查看响应。' }}</p><div v-if="!current.running" class="shortcut"><kbd>⌘</kbd><kbd>↵</kbd><span>发送请求</span></div></div>
+          <div v-else-if="!current.error && !current.progress?.length" class="response-empty"><div class="empty-orbit"><ArrowUpRight :size="32"/></div><h3>{{ current.running ? '请求正在路上' : '准备好，发出第一个请求' }}</h3><p>{{ current.running ? '响应流式接收，完成后将在这里展示。' : '输入接口地址，点击发送，在这里查看响应。' }}</p><div v-if="!current.running" class="shortcut"><kbd>⌘</kbd><kbd>↵</kbd><span>发送请求</span></div></div>
           </div>
         </section>
         </template>
@@ -555,9 +644,9 @@ onUnmounted(() => { document.removeEventListener('keydown', keydown); removeClos
       </div>
       <footer><span class="hint">保存后生效，关闭不保存。</span><NButton type="primary" :loading="saving" @click="saveEnvironments">保存配置</NButton></footer>
     </template>
-    <template v-if="modal === 'import'"><div class="import-types"><button :class="{ active: importMode === 'openapi' }" @click="importMode = 'openapi'; importResult = undefined">OpenAPI 3.0 / 3.1</button><button :class="{ active: importMode === 'curl' }" @click="importMode = 'curl'; importResult = undefined">cURL</button><div class="flex-spacer"></div><button class="text-button" :disabled="!desktop" @click="selectImportFile"><ArrowUpFromLine :size="14"/> 选择文件</button></div><textarea v-model="importText" class="import-editor" :placeholder="importMode === 'curl' ? `curl 'https://api.example.com/users'` : '粘贴 OpenAPI JSON 或 YAML…'" aria-label="导入内容" spellcheck="false" @input="importResult = undefined"></textarea><p v-if="importError" class="error-text" role="alert">{{ importError }}</p><div v-if="importResult" class="import-report"><strong><Check :size="15"/> 可导入 {{ importResult.requests.length }} 个请求</strong><ul><li v-for="warning in importResult.warnings" :key="warning">{{ warning }}</li></ul><div class="import-summary"><span v-for="request in importResult.requests.slice(0, 8)" :key="request.id">{{ request.method }} {{ request.name }}</span><span v-if="importResult.requests.length > 8">… 以及其他 {{ importResult.requests.length - 8 }} 个请求</span></div></div><footer><span class="hint">不执行 shell 命令 · 最多 10 MiB · 导入前显示兼容报告</span><button v-if="!importResult" class="button send" @click="previewImport">解析预览</button><button v-else class="button send" :disabled="saving" @click="applyImport">确认导入</button></footer></template>
+    <template v-if="modal === 'import'"><div class="import-types"><button :class="{ active: importMode === 'openapi' }" @click="importMode = 'openapi'; importResult = undefined">OpenAPI 3.0 / 3.1</button><button :class="{ active: importMode === 'postman' }" @click="importMode = 'postman'; importResult = undefined">Postman 2.0 / 2.1</button><button :class="{ active: importMode === 'curl' }" @click="importMode = 'curl'; importResult = undefined">cURL</button><div class="flex-spacer"></div><button class="text-button" :disabled="!desktop" @click="selectImportFile"><ArrowUpFromLine :size="14"/> 选择文件</button></div><textarea v-model="importText" class="import-editor" :placeholder="importMode === 'curl' ? `curl 'https://api.example.com/users'` : importMode === 'postman' ? '粘贴 Postman Collection JSON…' : '粘贴 OpenAPI JSON 或 YAML…'" aria-label="导入内容" spellcheck="false" @input="importResult = undefined"></textarea><p v-if="importError" class="error-text" role="alert">{{ importError }}</p><div v-if="importResult" class="import-report"><strong><Check :size="15"/> 可导入 {{ importResult.requests.length }} 个请求</strong><ul><li v-for="warning in importResult.warnings" :key="warning">{{ warning }}</li></ul><div class="import-summary"><span v-for="request in importResult.requests.slice(0, 8)" :key="request.id">{{ request.method }} {{ request.name }}</span><span v-if="importResult.requests.length > 8">… 以及其他 {{ importResult.requests.length - 8 }} 个请求</span></div></div><footer><span class="hint">不执行 shell 命令 · 最多 10 MiB · 导入前显示兼容报告</span><button v-if="!importResult" class="button send" @click="previewImport">解析预览</button><button v-else class="button send" :disabled="saving" @click="applyImport">确认导入</button></footer></template>
     <template v-if="modal === 'curl' && curlPreview"><p class="modal-intro">基于生成时的请求和环境配置，包含认证值。生成不会发送请求或执行前后置 JavaScript。</p><textarea class="import-editor" :value="curlPreview.source" readonly aria-label="cURL 脚本预览" spellcheck="false"/><footer><span class="hint">导出后可在终端运行 ./request.sh</span><button class="button" @click="copyResponse(curlPreview.source)">复制脚本</button><button class="button send" @click="exportCurlScript">导出 .sh</button></footer></template>
-    <template v-if="modal === 'settings'"><div class="settings-card"><ShieldCheck :size="22"/><div><h3>本地优先，数据由你掌握</h3><p>接口与环境保存在 SQLite；敏感配置保存在 macOS 钥匙串。历史和响应缓存在本机，可能含服务端返回的敏感信息。</p></div></div><div class="settings-grid"><span>单次响应上限</span><strong>100 MiB</strong><span>响应预览上限</span><strong>256 KiB</strong><span>历史保留</span><strong>200 条 / 500 MiB</strong><span>并发请求</span><strong>最多 4 个</strong></div><div class="backup-actions"><button class="button" @click="exportBackup"><ArrowUpFromLine :size="16"/> 导出备份</button><button class="button" @click="restoreBackup"><ArrowDownToLine :size="16"/> 恢复备份</button></div><p class="hint">备份不含历史响应。敏感值默认清空；自由文本中的密钥需自行检查。恢复会替换当前集合与环境。</p></template>
+    <template v-if="modal === 'settings'"><div class="settings-card"><ShieldCheck :size="22"/><div><h3>本地优先，数据由你掌握</h3><p>接口与环境保存在 SQLite；敏感配置保存在 macOS 钥匙串。历史和响应缓存在本机，可能含服务端返回的敏感信息。</p></div></div><div class="settings-grid"><span>单次响应上限</span><strong>100 MiB</strong><span>响应预览上限</span><strong>256 KiB</strong><span>历史保留</span><strong>200 条 / 500 MiB</strong><span>并发请求</span><strong>最多 4 个</strong></div><div class="backup-actions"><button class="button" @click="exportBackup"><ArrowUpFromLine :size="16"/> 导出备份</button><button class="button" @click="restoreBackup"><ArrowDownToLine :size="16"/> 恢复备份</button></div><div class="documentation-actions"><strong><FileText :size="16"/> 生成接口文档</strong><span>按集合分组，包含参数说明、默认值、备注和请求体示例；认证值与敏感字段会隐藏。</span><div><button class="button" @click="exportDocumentation('html')">导出 HTML</button><button class="button" @click="exportDocumentation('markdown')">导出 Markdown</button></div></div><p class="hint">备份不含历史响应。敏感值默认清空；自由文本中的密钥需自行检查。恢复会替换当前集合与环境。</p></template>
     <template v-if="modal === 'help'"><p class="modal-intro">SmartAPI 是一个面向个人开发者的本地 API 客户端。</p><ol class="help-steps"><li>选择项目，新建请求或导入 OpenAPI / cURL。</li><li v-pre>在环境中配置 baseUrl、token 等变量，用 {{变量名}} 引用。</li><li>在「脚本」中填写前置和后置 JavaScript，勾选启用。</li><li>按 ⌘↵ 发送，查看响应与执行报告；提取变量可手动写回运行环境。</li><li>按 ⌘S 保存定义；在历史中复用请求和查看缓存响应。</li></ol><p class="hint">脚本提供 api.variables、api.request、api.response、api.test 和 console.log；仅支持同步执行，不兼容完整 Postman pm API。暂不包含 WebSocket、SSE、Mock、OAuth 授权流程或团队同步。</p><p class="hint">响应仅作为文本展示，不执行 HTML。截断或二进制响应不能由脚本读取为完整文本。</p></template>
   </NModal>
   <NModal :show="!!question" preset="card" class="workspace-modal confirm-modal" :title="question?.title" :mask-closable="false" @update:show="value => { if (!value) answer(null) }"><form v-if="question" @submit.prevent="answer(question.input ? question.value : 'yes')"><p>{{ question.description }}</p><NInput v-if="question.input" v-model:value="question.value" autofocus :input-props="{ 'aria-label': '名称' }"/><footer><NButton @click="answer(null)">取消</NButton><NButton :type="question.danger ? 'error' : 'primary'" :disabled="question.input && !question.value.trim()" attr-type="submit">确认</NButton></footer></form></NModal>
